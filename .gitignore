@@ -1,5 +1,6 @@
 # Ignore compiled Python files
 __pycache__/
+.DS_Store
 *.pyc
 *.pyo
  # Ignore pickle files
@@ -20,4 +21,18 @@ db/
 raw_structured_dumps/
 *.pdf
 .env
-.env
+.env.*
+!.env.example
+.aws/
+.ssh/
+.netrc
+*.pem
+*.key
+/kb_admin_state/
+/projects/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*

@@ -1,47 +1,32 @@
+# API and runtime
+fastapi
+starlette
+uvicorn[standard]
+python-multipart
+python-dotenv
+pydantic
+httpx==0.28.1
 
-# Vector Databases & Embeddings
-chromadb
-tiktoken
-sentence-transformers
-boto3
-requests
-transformers
-datasets
-faiss-cpu
+# Document processing
 python-docx
-pandas
-qdrant-client
-pymilvus
-weaviate-client
+lxml
 PyPDF2
 
-# AI Models & APIs
-google-generativeai
-pinecone
-google-genai
-python-multipart
-openai
-tldextract
-accelerate
-huggingface_hub
-groq
-python-dotenv
-fastapi
-langdetect
-httpx==0.28.1
-deep-translator
+# FAISS and embeddings
+faiss-cpu
+sentence-transformers
+numpy
+scikit-learn
 
-# LangChain
+# Model providers and language utilities
+openai
+groq
+google-generativeai
+langdetect
+pytz
+
+# Keep the LangChain compatibility pins aligned.
 langchain==0.2.16
 langchain-core==0.2.43
 langchain-community==0.2.16
-langchain-together==0.1.5
 langchain-text-splitters==0.2.4
-
-# Other Dependencies
-curl_cffi
-
-# Kokoro Neural Text-to-Speech (Free)
-kokoro>=0.9.4
-misaki[en]
-soundfile

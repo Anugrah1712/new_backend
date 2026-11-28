@@ -8,6 +8,30 @@ from urllib.parse import urlsplit, urlunsplit
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
+
+AU_SOURCE_HOSTS = frozenset({"au.bank.in", "www.au.bank.in", "aubank.in", "www.aubank.in"})
+
+
+def is_approved_source_url(url):
+    if (
+        not isinstance(url, str)
+        or not url
+        or any(char.isspace() or ord(char) < 32 for char in url)
+        or "\\" in url
+    ):
+        return False
+    try:
+        parsed = urlsplit(url)
+        return (
+            parsed.scheme == "https"
+            and parsed.hostname in AU_SOURCE_HOSTS
+            and parsed.port in (None, 443)
+            and "@" not in parsed.netloc
+        )
+    except ValueError:
+        return False
+
+
 def normalize_url(url):
     p = urlsplit(str(url).strip())
     return urlunsplit((
@@ -78,7 +102,10 @@ def savings_overview_urls(records, indexed_urls=None):
             and (available is None or normalize_url(r["url"]) in available)]
 def load_metadata(path):
     with open(path, "r", encoding="utf-8") as f:
-        records = json.load(f)
+        return validate_metadata_records(json.load(f))
+
+
+def validate_metadata_records(records):
     if not isinstance(records, list) or not records:
         raise ValueError("Metadata must be a non-empty JSON array.")
     result = []
@@ -88,11 +115,12 @@ def load_metadata(path):
             raise ValueError(f"Invalid record {i}")
         if not all(k in item for k in ("url", "category", "product", "summary")):
             raise ValueError(f"Missing metadata fields in record {i}")
+        if not is_approved_source_url(item["url"]):
+            raise ValueError(f"Metadata record {i} must use an approved AU Bank HTTPS URL.")
         url = normalize_url(item["url"])
         products = item["product"]
         if (
-            not url.startswith(("https://", "http://"))
-            or not isinstance(products, list)
+            not isinstance(products, list)
             or not all(isinstance(p, str) and p.strip() for p in products)
             or not isinstance(item["summary"], str)
         ):
@@ -755,7 +783,7 @@ Return ONLY a JSON object, no prose or code fences:
         # Do not invent a product selection.
         state["pending_question"] = question
         return {"status": "clarify", "response":
-                "I couldn't process that fully. Could you please try your question again?",
+                "I can help with AU Bank accounts, cards, deposits, and loans. Which topic is your question about?",
                 "state": state}
     scope = data.get("scope")
     intent = data.get("intent")

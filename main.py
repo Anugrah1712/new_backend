@@ -1,6 +1,11 @@
-# main.py
 from pathlib import Path
-from conversation_layer import finalize_answer, conversational_guardrail, is_casual_social
+from dotenv import load_dotenv
+
+BASE_DIR = str(Path(__file__).resolve().parent)
+load_dotenv(Path(BASE_DIR) / ".env", override=False)
+
+from safe_session import ChatSessions, ConversationBusy, append_chat_turn, load_session, save_session
+from conversation_layer import finalize_answer, conversational_guardrail, is_casual_social, opening_reply, scope_redirect
 import builtins as _console
 import logging as _logging
 import contextvars as _contextvars
@@ -9,26 +14,27 @@ import contextvars as _contextvars
 def print(*args, **kwargs):
     return None
 
-from metadata_router import load_metadata, distinct_products
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException,Request, Header
+from metadata_router import distinct_products, is_approved_source_url, validate_metadata_records
+from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Request, Depends
 from typing import List, Optional
-from preprocess import preprocess_vectordbs
+from preprocess import DocumentProcessingError, stage_faiss_documents
 from inference import (
-    inference,
+    inference_from_faiss,
+    ProviderConfigurationError,
     clean_customer_text,
     validate_greeting,
     _aura_stage_timings,
 )
-from webscrape import scrape_web_data
 import uvicorn
-import os, json, validators, pickle
-import tldextract
+import os, json
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
-from langchain_community.vectorstores import FAISS
-from langchain_community.embeddings import HuggingFaceEmbeddings
-from dotenv import load_dotenv
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field, StrictBool
+from wallet_guard import ChatAdmissionMiddleware, bounded_inference_settings, MAX_QUESTION_CHARS
+from model_allowlist import normalize_allowed_model, resolve_chat_model
+from provider_budget import configured_model_prices
+from model_budget import BudgetConfigurationError, BudgetExceeded
+from embedding_policy import get_embeddings, validate_embedding_model
 from datetime import datetime
 import sqlite3
 import threading
@@ -51,18 +57,51 @@ from metadata_router import (
 
 from inference import inference_selected_urls, indexed_source_urls
 
-BASE_DIR = os.path.abspath(os.path.dirname(__file__))
-load_dotenv(os.path.join(BASE_DIR, ".env"), override=True)
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(ChatAdmissionMiddleware)
+from critical_surface_guard import CriticalSurfaceGuard
+app.add_middleware(CriticalSurfaceGuard)
 
-print("Theme admin key configured:", bool(os.getenv("THEME_ADMIN_KEY")))
 
-app = FastAPI()
+@app.exception_handler(BudgetConfigurationError)
+async def handle_budget_configuration_error(_request: Request, exc: BudgetConfigurationError):
+    _logging.getLogger(__name__).warning("Model budget configuration rejected a request: %s", exc)
+    return JSONResponse({"detail": "Chat model is temporarily unavailable."}, status_code=503)
 
-BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+
+@app.exception_handler(ProviderConfigurationError)
+async def handle_provider_configuration_error(_request: Request, exc: ProviderConfigurationError):
+    _logging.getLogger(__name__).warning("%s", exc)
+    return JSONResponse({"detail": "Chat model is temporarily unavailable."}, status_code=503)
+
+
+@app.exception_handler(BudgetExceeded)
+async def handle_budget_exceeded(_request: Request, exc: BudgetExceeded):
+    _logging.getLogger(__name__).warning("Model budget rejected a request: %s", exc)
+    return JSONResponse({"detail": "Chat model usage limit reached."}, status_code=429)
+
+
+def validate_chat_model(value):
+    try:
+        return normalize_allowed_model(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def require_admin(request: Request):
+    identity = request.scope.get("admin_identity")
+    if identity is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Administrator authentication required",
+            headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"},
+        )
+    return identity
+
 
 # Initialize SQLite DB
 DB_PATH = os.getenv("DB_PATH", os.path.join(BASE_DIR, "chatlog.db"))
-os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
 conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 cursor = conn.cursor()
 cursor.execute('''
@@ -92,33 +131,51 @@ def save_chat_log(question, answer, ip, project_name):
         _console.print(f"[SQLITE ERROR] Failed to save chat: {exc!r}", flush=True)
 
 
-# Allow frontend CORS origins
-origins = [
-    os.getenv("AWS_IP"),
-    os.getenv("DOMAIN1"),
-    os.getenv("DOMAIN2"),
-    os.getenv("LOCAL"),
-    os.getenv("DATALYSIS"),
-    os.getenv("GENAITECHSOL"),
-    os.getenv("KUNJWEB"),
-    os.getenv("RAHI"),
-    os.getenv("LUCKPAY"),
-    os.getenv("ANUWEB"),
-    os.getenv("BAJAJ"),
-    os.getenv("DOMAIN3"),
-    os.getenv("AUBANK1"),
-    os.getenv("AUBANK2")
-]
+# Keep existing deployments compatible with the previous origin settings.
+def _cors_origins():
+    from urllib.parse import urlsplit
+
+    configured = os.getenv("CORS_ALLOWED_ORIGINS")
+    if configured is not None:
+        values = configured.split(",")
+    else:
+        values = [os.getenv(key, "") for key in (
+            "AWS_IP", "DOMAIN1", "DOMAIN2", "LOCAL", "DATALYSIS",
+            "GENAITECHSOL", "KUNJWEB", "ANUWEB", "BAJAJ", "DOMAIN3",
+            "AUBANK1", "AUBANK2", "ADMINISTRATOR", "ADMINISTRATOR1",
+        )]
+
+    origins = []
+    for value in values:
+        origin = value.strip().rstrip("/")
+        try:
+            parsed = urlsplit(origin)
+            if parsed.port == 0:
+                continue
+        except ValueError:
+            continue
+        if (
+            parsed.scheme in {"http", "https"}
+            and parsed.hostname
+            and not parsed.path
+            and not parsed.username
+            and not parsed.password
+            and not any(char in origin for char in ("?", "#", "@", "*"))
+            and not any(char.isspace() for char in origin)
+        ):
+            origins.append(origin)
+    return list(dict.fromkeys(origins))
+
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins,
+    allow_origins=_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+AU_BANK_PROJECT = "au-bank"
 BASE_OUTPUT_DIR = os.getenv("BASE_OUTPUT_DIR", os.path.join(BASE_DIR, "projects"))
 os.makedirs(BASE_OUTPUT_DIR, exist_ok=True)
 
@@ -126,311 +183,612 @@ print("🧱 BASE_OUTPUT_DIR =", BASE_OUTPUT_DIR)
 print("🧱 Contents of BASE_OUTPUT_DIR:", os.listdir(BASE_OUTPUT_DIR))
 
 
-session_state = {
-    "retriever": None,
-    "preprocessing_done": False,
-    "index": None,
-    "docstore": None,
-    "embedding_model_global": None,
-    "selected_vectordb": "FAISS",
-    "selected_chat_model": None,
-    "messages": []
-}
+chat_sessions = ChatSessions()
 
-conversation_states = {}
-conversation_lock = threading.Lock()
+from faiss_manager import load_secure_faiss
+from faiss_manager import active_paths, manifest_for_index, finalize_staging
 
-# ------------------------ 🔧 Helper to Rebuild FAISS Retriever ------------------------ #
-from langchain_community.vectorstores import FAISS
-from langchain_community.embeddings import SentenceTransformerEmbeddings
+# Task 02: ingestion containment. Only explicitly enabled, authorized, bounded
+# document ingestion is allowed. URL scraping is disabled pending Task 11's
+# redirect/DNS/SSRF protections. Publication staging arrives in Task 19.
 
-import faiss
-import pickle
-import os
+def _au_bank_project_dir(project_name: Optional[str] = None) -> str:
+    """Resolve the fixed knowledge-base directory for all API routes."""
+    # The existing admin form may still identify its project.
+    if project_name is not None and project_name != AU_BANK_PROJECT:
+        raise HTTPException(status_code=403, detail="Requested project is not available")
 
-@lru_cache(maxsize=4)
-def _shared_embeddings(model_name):
-    """Load the sentence-transformer once per process/model.
-
-    The same embedding instance is reused by FAISS and metadata ranking;
-    no model, prompts, source filtering, or retrieval parameters change.
-    """
-    from langchain_community.embeddings import SentenceTransformerEmbeddings
-    return SentenceTransformerEmbeddings(model_name=model_name)
+    directory = Path(BASE_OUTPUT_DIR).resolve() / AU_BANK_PROJECT
+    if directory.is_symlink():
+        raise HTTPException(status_code=403, detail="Invalid project path")
+    return str(directory)
 
 
-@lru_cache(maxsize=4)
-def _legacy_retriever_cached(abs_index_path, faiss_mtime_ns, pickle_mtime_ns):
-    """Reuse legacy retriever until either FAISS index file changes."""
-    model_name = "sentence-transformers/all-MiniLM-L6-v2"
-    embeddings = _shared_embeddings(model_name)
-    index_faiss_path = os.path.join(abs_index_path, "index.faiss")
-    index_pkl_path = os.path.join(abs_index_path, "index.pkl")
+_INGESTION_LOCK = threading.Lock()
+_MAX_DOC_FILES = 20
+_MAX_DOC_BYTES = 20 * 1024 * 1024
+_DOCUMENT_SIGNATURES = {".pdf": b"%PDF-", ".docx": b"PK\x03\x04"}
 
-    # ✅ Proper FAISS load with docstore + mapping
-    index = faiss.read_index(index_faiss_path)
 
-    with open(index_pkl_path, "rb") as f:
-        store_data = pickle.load(f)
+def _ingestion_project_dir(project_name: Optional[str] = None) -> str:
+    directory = _au_bank_project_dir(project_name)
+    if not os.path.isdir(directory):
+        raise HTTPException(status_code=400, detail="Project must exist before ingestion")
+    return directory
 
-    vectorstore = FAISS(
-        embedding_function=embeddings,
-        index=index,
-        docstore=store_data["docstore"],
-        index_to_docstore_id=store_data["index_to_docstore_id"]
+
+async def _validate_ingestion_uploads(doc_files, metadata_file):
+    if len(doc_files or []) > _MAX_DOC_FILES:
+        raise HTTPException(status_code=413, detail="Too many documents")
+    for upload in list(doc_files or []) + ([metadata_file] if metadata_file else []):
+        name = upload.filename or ""
+        if not name or any(ord(char) < 32 for char in name) or os.path.basename(name.replace("\\", "/")) != name:
+            raise HTTPException(status_code=400, detail="Invalid upload filename")
+        extension = os.path.splitext(name)[1].lower()
+        if extension not in ({".json"} if upload is metadata_file else _DOCUMENT_SIGNATURES):
+            raise HTTPException(status_code=415, detail="Unsupported upload file type")
+        # Read bounded content, then rewind so the existing parser can consume it.
+        size = 0
+        await upload.seek(0)
+        while True:
+            chunk = await upload.read(min(1024 * 1024, _MAX_DOC_BYTES + 1 - size))
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > _MAX_DOC_BYTES:
+                raise HTTPException(status_code=413, detail="Uploaded file exceeds 20 MiB")
+        await upload.seek(0)
+        if size == 0:
+            raise HTTPException(status_code=400, detail="Empty upload")
+        if upload is not metadata_file:
+            signature = _DOCUMENT_SIGNATURES[extension]
+            header = await upload.read(len(signature))
+            await upload.seek(0)
+            if header != signature:
+                raise HTTPException(status_code=415, detail="Document contents do not match its file type.")
+
+
+@app.get("/admin/session")
+async def administrator_session(admin=Depends(require_admin)):
+    """Verify a bearer token without exposing hashes or enabling ingestion."""
+    return {"authenticated": True, "role": "administrator", "identity": admin,
+            "staging_enabled": os.environ.get("ENABLE_ADMIN_STAGING", "").lower() == "true", "publication_approved": False}
+
+
+
+@app.get("/admin/knowledge-base")
+def admin_knowledge_base(response: Response, _admin=Depends(require_admin)):
+    """Read the dashboard inventory without changing releases or settings."""
+    from faiss_manager import FILES, RELEASE_RE
+    from kb_journal import recent_publications
+    from kb_operations import recent_staged_releases
+
+    response.headers["Cache-Control"] = "no-store"
+    root = Path(_au_bank_project_dir())
+    active_release = None
+    active_status = "not_published"
+    pointer = root / "faiss_active.json"
+    if pointer.exists() or pointer.is_symlink():
+        try:
+            index_dir, _ = active_paths(root)
+            active_release = Path(index_dir).name
+            active_status = "active"
+        except (OSError, RuntimeError, ValueError):
+            active_status = "unavailable"
+
+    def release_exists(release):
+        if not isinstance(release, str) or not RELEASE_RE.fullmatch(release):
+            return False
+        directory = root / release
+        manifest = Path(manifest_for_index(directory))
+        paths = [directory / name for name in (*FILES, "metadata.json")] + [manifest]
+        return (
+            not directory.is_symlink()
+            and not manifest.parent.is_symlink()
+            and all(not path.is_symlink() and path.is_file() for path in paths)
+        )
+
+    try:
+        published = recent_publications(root)
+        published_set = set(published)
+        staged = [
+            release for release in recent_staged_releases()
+            if release != active_release and release not in published_set and release_exists(release)
+        ]
+        previous = [release for release in published if release != active_release and release_exists(release)]
+        configuration = None
+        settings_path = root / "session_state.json"
+        if settings_path.is_symlink():
+            raise ValueError("Unsafe chatbot settings path")
+        if settings_path.is_file():
+            state = load_session(root)
+            configuration = {
+                key: state.get(key) for key in (
+                    "chatbot_title", "initial_message", "quick_questions", "selected_chat_model", "custom_prompt",
+                )
+            }
+            configuration.update(bounded_inference_settings(state))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=503, detail="Administrator dashboard data is unavailable.") from exc
+
+    return {
+        "staging_enabled": os.environ.get("ENABLE_ADMIN_STAGING", "").lower() == "true",
+        "active_status": active_status,
+        "active_release": active_release,
+        "staged_releases": staged,
+        "previous_releases": previous,
+        "configuration": configuration,
+    }
+
+
+@app.post("/admin/knowledge-base/rollback")
+async def admin_rollback_knowledge_base(
+    request: Request,
+    admin=Depends(require_admin),
+):
+    """Restore a previously verified AU Bank FAISS release."""
+    import json
+    import logging
+    import re
+    from fastapi.concurrency import run_in_threadpool
+
+    if os.environ.get("ENABLE_ADMIN_STAGING", "").lower() != "true":
+        raise HTTPException(
+            status_code=403,
+            detail="Knowledge-base administration is disabled",
+        )
+
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise HTTPException(status_code=415, detail="JSON required")
+
+    raw = await request.body()
+
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+
+    if not isinstance(payload, dict) or set(payload) != {"target_release"}:
+        raise HTTPException(status_code=422, detail="Invalid request fields")
+
+    target = payload["target_release"]
+
+    if not isinstance(target, str) or not re.fullmatch(
+        r"faiss_release_[0-9a-f]{32}", target
+    ):
+        raise HTTPException(status_code=422, detail="Invalid release name")
+
+    if not _INGESTION_LOCK.acquire(blocking=False):
+        raise HTTPException(
+            status_code=409,
+            detail="Knowledge-base operation already in progress",
+        )
+
+    logger = logging.getLogger("kb_admin_audit")
+
+    from kb_operations import (
+        KnowledgeBaseBusy,
+        record_kb_audit,
     )
 
-    # ✅ Optional debug print
-    print("✅ Docstore size:", len(vectorstore.docstore._dict))
-    print("✅ Index-to-docstore-id mapping keys (sample):", list(vectorstore.index_to_docstore_id.keys())[:5])
+    try:
+        return await run_in_threadpool(
+            _run_admin_rollback_with_lock,
+            target,
+            admin,
+            logger,
+            record_kb_audit,
+        )
+    except KnowledgeBaseBusy:
+        raise HTTPException(
+            status_code=409,
+            detail="Another knowledge-base operation is running",
+        )
+    finally:
+        _INGESTION_LOCK.release()
 
-    keys = list(vectorstore.docstore._dict.keys())[:5]
-    for i, k in enumerate(keys):
-        print(f"[✅] Doc {i+1} (ID: {k}) preview: {vectorstore.docstore._dict[k].page_content[:120]}")
 
-    return vectorstore.as_retriever()
+def _run_admin_rollback_with_lock(
+    target, admin, logger, record_kb_audit
+):
+    from kb_operations import knowledge_base_lock
+
+    with knowledge_base_lock():
+        return _execute_admin_rollback_locked(
+            target, admin, logger, record_kb_audit
+        )
 
 
-async def rebuild_faiss_retriever(index_path: str):
-    abs_index_path = os.path.abspath(index_path)
-    faiss_file = os.path.join(abs_index_path, "index.faiss")
-    pickle_file = os.path.join(abs_index_path, "index.pkl")
-    return _legacy_retriever_cached(
-        abs_index_path,
-        os.stat(faiss_file).st_mtime_ns,
-        os.stat(pickle_file).st_mtime_ns,
+def _execute_admin_rollback_locked(
+    target, admin, logger, record_kb_audit
+):
+    from faiss_manager import active_paths, rollback_release
+
+    previous_release = None
+
+    try:
+        domain_folder = _ingestion_project_dir()
+        current_dir, _ = active_paths(domain_folder)
+        previous_release = os.path.basename(current_dir)
+
+        if target == previous_release:
+            record_kb_audit(
+                identity=admin,
+                action="rollback",
+                outcome="already_active",
+                previous_release=previous_release,
+                target_release=target,
+            )
+            return {
+                "status": "already_active",
+                "active_release": target,
+            }
+
+        # Reject unknown releases before invoking the FAISS loader.
+        # The FAISS manager performs full integrity verification.
+        from pathlib import Path as _Path
+
+        target_directory = _Path(domain_folder) / target
+
+        if not target_directory.is_dir() or target_directory.is_symlink():
+            raise HTTPException(
+                status_code=404,
+                detail="Knowledge-base release not found",
+            )
+
+        embeddings = get_embeddings()
+
+        rollback_release(
+            domain_folder,
+            target,
+            embeddings,
+            identity=admin,
+        )
+
+        _load_metadata_index.cache_clear()
+
+        record_kb_audit(
+            identity=admin,
+            action="rollback",
+            outcome="success",
+            previous_release=previous_release,
+            target_release=target,
+        )
+
+        logger.warning(
+            "KB_ROLLBACK_SUCCESS previous=%s target=%s",
+            previous_release,
+            target,
+        )
+
+        return {
+            "status": "active",
+            "previous_release": previous_release,
+            "active_release": target,
+        }
+
+    except (HTTPException, PermissionError) as exc:
+        status_code = exc.status_code if isinstance(exc, HTTPException) else 403
+        record_kb_audit(
+            identity=admin,
+            action="rollback",
+            outcome="rejected",
+            previous_release=previous_release,
+            target_release=target,
+            detail=str(status_code),
+        )
+        if isinstance(exc, PermissionError):
+            raise HTTPException(status_code=403, detail="Rollback target is not authorized") from exc
+        raise
+
+    except Exception:
+        logger.exception(
+            "KB_ROLLBACK_FAILED target=%s",
+            target,
+        )
+        record_kb_audit(
+            identity=admin,
+            action="rollback",
+            outcome="failed",
+            previous_release=previous_release,
+            target_release=target,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Knowledge-base rollback failed",
+        )
+
+
+
+class KBApprovalRequest(BaseModel):
+    release: str
+    source_reviewed: StrictBool = False
+    review_reference: str = Field(min_length=8, max_length=500)
+
+
+@app.post("/admin/knowledge-base/approve-and-activate")
+async def approve_and_activate_kb(
+    payload: KBApprovalRequest,
+    admin: str = Depends(require_admin),
+):
+    """Approve and activate an independently reviewed FAISS release."""
+    from faiss_manager import RELEASE_RE, load_secure_faiss
+    from kb_approval import approve_release, require_independent_review
+    from kb_activation import activate_release
+    from kb_operations import (
+        async_knowledge_base_lock,
+        KnowledgeBaseBusy,
+        record_kb_audit,
     )
+
+    if os.environ.get("ENABLE_ADMIN_STAGING", "").lower() != "true":
+        raise HTTPException(
+            status_code=403,
+            detail="Administrator publication is disabled",
+        )
+
+    if not payload.source_reviewed:
+        raise HTTPException(
+            status_code=422,
+            detail="Independent source review confirmation is required",
+        )
+
+    review_reference = payload.review_reference.strip()
+    if len(review_reference) < 8 or any(ord(char) < 32 for char in review_reference):
+        raise HTTPException(status_code=422, detail="A valid review reference is required.")
+
+    if not RELEASE_RE.fullmatch(payload.release):
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid release identifier",
+        )
+
+    project_dir = _ingestion_project_dir()
+
+    try:
+        async with async_knowledge_base_lock():
+            release_dir = Path(project_dir) / payload.release
+            manifest = (
+                Path(project_dir)
+                / "faiss_manifests"
+                / (payload.release + ".json")
+            )
+
+            if (
+                release_dir.is_symlink()
+                or not release_dir.is_dir()
+                or manifest.is_symlink()
+                or not manifest.is_file()
+            ):
+                raise HTTPException(
+                    status_code=404,
+                    detail="Release not found",
+                )
+
+            require_independent_review(project_dir, payload.release, admin)
+            embeddings = get_embeddings()
+
+            # Verify the actual FAISS files before approving.
+            load_secure_faiss(
+                release_dir,
+                embeddings,
+                manifest,
+            )
+
+            approval_id = approve_release(
+                project_dir=project_dir,
+                release=payload.release,
+                approved_by=admin,
+            )
+
+            result = activate_release(
+                project_dir=project_dir,
+                target_release=payload.release,
+                embeddings=embeddings,
+                identity=admin,
+                action="publish",
+            )
+
+            _load_metadata_index.cache_clear()
+
+            record_kb_audit(
+                identity=admin,
+                action="publish",
+                outcome=result["status"],
+                previous_release=result.get("previous_release"),
+                target_release=payload.release,
+                detail=(
+                    "approval_id=" + approval_id
+                    + "; review_reference=" + review_reference
+                ),
+            )
+
+            return {
+                **result,
+                "approval_id": approval_id,
+                "approved_by": admin,
+                "review_reference": review_reference,
+            }
+
+    except KnowledgeBaseBusy:
+        raise HTTPException(
+            status_code=409,
+            detail="Another knowledge-base operation is running",
+        )
+    except HTTPException:
+        raise
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        ) from exc
+    except Exception:
+        _logging.getLogger(__name__).exception(
+            "KB_APPROVAL_ACTIVATION_FAILED release=%s",
+            payload.release,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Knowledge-base approval or activation failed",
+        )
+
 
 @app.post("/preprocess")
 async def preprocess(
-    request: Request,
-    project_name: str = Form(None),
+    project_name: Optional[str] = Form(None),
     doc_files: Optional[List[UploadFile]] = File(None),
     metadata_file: Optional[UploadFile] = File(None),
     links: Optional[str] = Form(None),
-    embedding_model: str = Form(...),
+    embedding_model: Optional[str] = Form(None),
     chunk_size: int = Form(...),
-    chunk_overlap: int = Form(...)
+    chunk_overlap: int = Form(...),
+    admin: bool = Depends(require_admin),
 ):
-    try:
-        print("\n🛠️ [PREPROCESS] ➤ Started preprocessing request.")
-
-        # ✅ Ensure at least one input is provided
-        if not doc_files and not links:
-            raise HTTPException(status_code=400, detail="❌ You must provide at least one PDF or a URL.")
-
-                # ✅ Process links if provided
-        links_list = []
-        if links:
-            try:
-                links_list = json.loads(links)
-                print(f"🌐 [PREPROCESS] ➤ Received {len(links_list)} links for scraping.")
-                for link in links_list:
-                    print(f"🔗 Validating link: {link}")
-                    if not validators.url(link):
-                        raise HTTPException(status_code=400, detail=f"❌ Invalid URL: {link}")
-            except json.JSONDecodeError:
-                raise HTTPException(status_code=400, detail="❌ Invalid JSON format for 'links' field.")
-
-        # ✅ Process files if provided
-        if doc_files:
-            print(f"📎 [PREPROCESS] ➤ Uploaded {len(doc_files)} files:")
-            for file in doc_files:
-                print(f"   └── {file.filename}")
-                if file.filename == "":
-                    raise HTTPException(status_code=400, detail="❌ One of the uploaded files is empty!")
-
-        # ✅ Derive domain — use project_name as-is when given; only fall back to
-        # tldextract when we have no project_name and must derive one from a URL.
-        if project_name:
-            domain = project_name.strip()
-            print(f"📂 [PREPROCESS] ➤ Using provided project_name as domain: {domain}")
-        elif links_list:
-            domain_info = tldextract.extract(links_list[0])
-            domain = f"{domain_info.subdomain + '.' if domain_info.subdomain else ''}{domain_info.domain}.{domain_info.suffix}"
-            print(f"🌍 [PREPROCESS] ➤ Derived domain from links: {domain}")
-        else:
-            raise ValueError("Either project_name or links_list must be provided.")
-
-        domain_folder = os.path.join(BASE_OUTPUT_DIR, domain)
-        os.makedirs(domain_folder, exist_ok=True)
-        print(f"📁 [PREPROCESS] ➤ Created/using domain folder: {domain_folder}")
-        
-        metadata_stats = None
-        metadata_temp_path = None
-
-        if metadata_file is not None:
-            if not metadata_file.filename.lower().endswith(".json"):
-                raise HTTPException(
-                    status_code=400,
-                    detail="Metadata must be a JSON file."
-                )
-
-            raw_metadata = await metadata_file.read()
-
-            if len(raw_metadata) > 25 * 1024 * 1024:
-                raise HTTPException(
-                    status_code=413,
-                    detail="Metadata JSON exceeds the 25 MB limit."
-                )
-
-            metadata_temp_path = os.path.join(
-                domain_folder, "metadata.uploading.json"
-            )
-
-            try:
-                with open(metadata_temp_path, "wb") as f:
-                    f.write(raw_metadata)
-
-                metadata_records = load_metadata(
-                    metadata_temp_path
-                )
-
-                metadata_stats = {
-                    "total_urls": len(metadata_records),
-                    "distinct_products": len(
-                        distinct_products(metadata_records)
-                    )
-                }
-
-                print(
-                    "[METADATA] Validated:",
-                    metadata_stats
-                )
-
-            except (ValueError, json.JSONDecodeError, UnicodeError) as e:
-                if os.path.exists(metadata_temp_path):
-                    os.remove(metadata_temp_path)
-
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Invalid metadata JSON: {e}"
-                )
-
-
-                # ✅ Scrape web data if links provided — but reuse existing scraped
-        # data for this project if it was already scraped for these exact
-        # links, instead of re-crawling every time. Avoids hammering
-        # already-sensitive sites (bot protection, rate limits) on repeat
-        # requests for the same project+URLs.
-        scraped_data = []
-        if links_list:
-            cache_path = os.path.join(domain_folder, "scraped_cache.pkl")
-            meta_path = os.path.join(domain_folder, "scrape_meta.json")
-            sorted_links = sorted(links_list)
-
-            reused_cache = False
-            if os.path.exists(cache_path) and os.path.exists(meta_path):
-                try:
-                    with open(meta_path, "r") as f:
-                        meta = json.load(f)
-                    if meta.get("links") == sorted_links:
-                        with open(cache_path, "rb") as f:
-                            scraped_data = pickle.load(f)
-                        reused_cache = True
-                        print(f"♻️  [SCRAPER] ➤ Reusing existing scraped data for "
-                              f"'{domain}' — same links already scraped "
-                              f"({len(scraped_data)} pages cached).")
-                except Exception as e:
-                    print(f"⚠️ [SCRAPER] ➤ Couldn't read existing cache/meta, "
-                          f"will re-scrape: {e}")
-
-            if not reused_cache:
-                try:
-                    print("🕸️ [SCRAPER] ➤ Starting web scraping...")
-                    for link in links_list:
-                        scraped_data.extend(await scrape_web_data(link))
-                        print(f"✅ [SCRAPER] ➤ Scraped content from: {link}")
-                    with open(cache_path, "wb") as f:
-                        pickle.dump(scraped_data, f)
-                    with open(meta_path, "w") as f:
-                        json.dump({"links": sorted_links}, f)
-                    print(f"💾 [SCRAPER] ➤ Scraped data cached at: {domain_folder}")
-                except Exception as e:
-                    print(f"❌ [SCRAPER] ➤ Web scraping failed: {str(e)}")
-                    raise HTTPException(status_code=500, detail=f"Web scraping failed: {str(e)}")
-
-        # ✅ Proceed to vector DB preprocessing
-        print("🧠 [VECTORDB] ➤ Calling preprocess_vectordbs...")
+    # Admin-only ingestion; preprocessing creates an inactive release awaiting approval.
+    if os.environ.get("ENABLE_ADMIN_STAGING", "").lower() != "true":
+        raise HTTPException(status_code=403, detail="Administrator staging is disabled")
+    if links is not None and links.strip():
+        raise HTTPException(status_code=403, detail="URL ingestion disabled until SSRF controls are deployed")
+    if embedding_model is not None:
         try:
-            index, docstore, index_to_docstore_id, vectorstore, retriever, embedding_model_global, pinecone_index_name, vs, qdrant_client = await preprocess_vectordbs(
-                doc_files or [], embedding_model, chunk_size, chunk_overlap,
-                scraped_data, session_state["selected_vectordb"],
-                persist_directory=os.path.join(domain_folder, "faiss_index")
+            validate_embedding_model(embedding_model)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not 100 <= chunk_size <= 10000 or not 0 <= chunk_overlap <= chunk_size // 2:
+        raise HTTPException(status_code=422, detail="Chunk size must be 100 to 10000 and overlap at most half the chunk size.")
+    domain_folder = _ingestion_project_dir(project_name)
+    await _validate_ingestion_uploads(doc_files, metadata_file)
+    if not doc_files:
+        raise HTTPException(status_code=400, detail="At least one approved document is required")
+    if metadata_file is None:
+        raise HTTPException(status_code=400, detail="Metadata JSON is required.")
+    if not _INGESTION_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Another ingestion is in progress")
+    from kb_operations import (
+        async_knowledge_base_lock,
+        KnowledgeBaseBusy,
+        record_kb_audit,
+    )
+
+    from kb_approval import staging_content_binding
+    from faiss_manager import active_paths
+
+    previous_release = None
+
+    try:
+        try:
+            async with async_knowledge_base_lock():
+                try:
+                    previous_dir, _ = active_paths(domain_folder)
+                    previous_release = os.path.basename(previous_dir)
+                except (RuntimeError, ValueError, OSError):
+                    pass
+
+                try:
+                    result = await _preprocess_authorized(
+                        doc_files, metadata_file, chunk_size, chunk_overlap, domain_folder
+                    )
+
+                    record_kb_audit(
+                        identity=admin,
+                        action="stage",
+                        outcome="success",
+                        previous_release=previous_release,
+                        target_release=result["release"],
+                        detail=staging_content_binding(domain_folder, result["release"]),
+                    )
+
+                    return result
+
+                except Exception:
+                    record_kb_audit(
+                        identity=admin,
+                        action="stage",
+                        outcome="failed",
+                        previous_release=previous_release,
+                    )
+                    raise
+
+        except KnowledgeBaseBusy:
+            raise HTTPException(
+                status_code=409,
+                detail="Another knowledge-base operation is running",
             )
-            print(f"🧾 [POST-PROCESS] Docstore preview: {list(docstore._dict.keys())[:5]}")
-            print(f"🔗 [POST-PROCESS] Index to Docstore ID: {list(index_to_docstore_id.items())[:5]}")
-            print("✅ [VECTORDB] ➤ Embedding & indexing complete.")
+    finally:
+        _INGESTION_LOCK.release()
 
-            session_state.update({
-                "retriever": retriever,
-                "preprocessing_done": True,
-                "index": index,
-                "docstore": docstore,
-                "embedding_model_global": embedding_model_global,
-                "pinecone_index_name": pinecone_index_name,
-                "vs": vs,
-                "qdrant_client": qdrant_client
-            })
 
-            state_to_save = session_state.copy()
-            state_to_save["embedding_model_name"] = embedding_model
-            state_to_save.pop("retriever", None)
-            state_to_save.pop("index", None)
-            state_to_save.pop("docstore", None)
+async def _preprocess_authorized(doc_files, metadata_file, chunk_size, chunk_overlap, domain_folder):
+    try:
+        raw_metadata = await metadata_file.read()
+        metadata_records = validate_metadata_records(json.loads(raw_metadata.decode("utf-8")))
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid metadata JSON or source URLs.") from exc
 
-            with open(os.path.join(domain_folder, "session_state.pkl"), "wb") as f:
-                pickle.dump(state_to_save, f)
+    try:
+        staging_directory = os.path.join(domain_folder, "faiss_staging_" + uuid.uuid4().hex)
+        await stage_faiss_documents(doc_files, chunk_size, chunk_overlap, staging_directory)
+        with open(os.path.join(staging_directory, "metadata.json"), "xb") as handle:
+            handle.write(raw_metadata)
 
-            print("💾 [STATE] ➤ Session state saved to:", domain_folder)
-
-            if metadata_temp_path:
-                os.replace(
-                    metadata_temp_path,
-                    os.path.join(domain_folder, "metadata.json")
-                )
-
-            return {
-                "message": f"Preprocessing completed and saved in {domain_folder}",
-                "project_name": domain,
-                "metadata_enabled": metadata_stats is not None,
-                "metadata": metadata_stats
-            }
-
-        except Exception as e:
-            print(f"❌ [VECTORDB] ➤ Error in preprocess_vectordbs: {str(e)}")
-            raise HTTPException(status_code=500, detail=f"Preprocessing failed: {str(e)}")
-
+        finalized = finalize_staging(domain_folder, staging_directory, get_embeddings())
+        return {
+            "preprocessing_completed": True,
+            "publication_status": "awaiting_approval",
+            "message": "Verified FAISS release staged; administrator approval required",
+            "release": finalized["release"],
+            "release_directory": finalized["release_directory"],
+            "project_name": AU_BANK_PROJECT,
+            "metadata_enabled": True,
+            "metadata": {
+                "total_urls": len(metadata_records),
+                "distinct_products": len(distinct_products(metadata_records)),
+            },
+        }
+    except DocumentProcessingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HTTPException:
+        raise
     except Exception as e:
-        print(f"❌ [PREPROCESS] ➤ Unexpected Error: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Unexpected Error: {str(e)}")
+        _logging.getLogger(__name__).warning("Preprocessing failed (%s)", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Preprocessing failed.") from e
 
 @app.post("/select_vectordb")
-async def select_vectordb(vectordb: str = Form(...)):
-    session_state["selected_vectordb"] = vectordb
-    print(f"✅ Selected Vector DB: {vectordb}")
+async def select_vectordb(vectordb: str = Form(...),
+    admin: bool = Depends(require_admin),
+):
+    if vectordb != "FAISS":
+        raise HTTPException(status_code=422, detail="Only FAISS is permitted")
     return {"message": f"Vector DB set to: {vectordb}"}
 
 @app.post("/select_chat_model")
 async def select_chat_model(
     chat_model: str = Form(...),
+    project_name: Optional[str] = Form(None),
     custom_prompt: str = Form(None),
-    project_name: str = Form(None),
     max_output_tokens: int = Form(1024),  
     initial_message: str = Form("Hello! 👋 How can I help you today?"),
     chatbot_title: str = Form("AI Chat Assistant"),
     top_k: int = Form(8),  
     temperature: float = Form(0.3),
     quick_questions: str = Form(None)  # NEW: JSON-encoded array from the frontend
+,
+    admin: bool = Depends(require_admin),
 ):
-    session_state["selected_chat_model"] = chat_model
-    session_state["custom_prompt"] = custom_prompt
-    session_state["max_output_tokens"] = max_output_tokens 
-    session_state["initial_message"] = initial_message
-    session_state["chatbot_title"] = chatbot_title
-    session_state["top_k"] = top_k
-    session_state["temperature"] = temperature
-
+    if not (128 <= max_output_tokens <= 1024 and 1 <= top_k <= 10 and 0 <= temperature <= 1):
+        raise HTTPException(status_code=422, detail="Inference settings outside permitted limits")
+    chat_model = validate_chat_model(chat_model)
+    _, provider_model = resolve_chat_model(chat_model)
+    try:
+        configured_model_prices(provider_model)
+    except BudgetConfigurationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="The selected chat model is unavailable until its pricing is configured.",
+        ) from exc
+    domain_folder = _au_bank_project_dir(project_name)
     # NEW: parse the quick_questions JSON string into an actual list.
     # Falls back to [] on missing/invalid input rather than raising, since
     # this field is optional and we don't want a bad value to 500 the whole save.
@@ -440,25 +798,15 @@ async def select_chat_model(
             parsed_quick_questions = []
     except (json.JSONDecodeError, TypeError):
         parsed_quick_questions = []
-    session_state["quick_questions"] = parsed_quick_questions
 
     print(f"✅ Value of k: {top_k} & Temperature: {temperature}")
     print(f"✅ Chat model set: {chat_model}, Prompt: {custom_prompt}, Max Tokens: {max_output_tokens}")
     print(f"📝 Title: {chatbot_title}, Initial Message: {initial_message}")
     print(f"❓ Quick Questions: {parsed_quick_questions}")
 
-    # Use project_name directly
-    domain = project_name or "local_upload"
-    domain_folder = os.path.join(BASE_OUTPUT_DIR, domain)
-
-    # Load existing session state pickle (if exists)
-    session_file = os.path.join(domain_folder, "session_state.pkl")
+    session_file = os.path.join(domain_folder, "session_state.json")
     if os.path.exists(session_file):
-        try:
-            with open(session_file, "rb") as f:
-                loaded_session = pickle.load(f)
-        except:
-            loaded_session = {}
+        loaded_session = load_session(domain_folder)
     else:
         loaded_session = {}
 
@@ -475,8 +823,7 @@ async def select_chat_model(
 
     # Save back to file
     os.makedirs(domain_folder, exist_ok=True)
-    with open(session_file, "wb") as f:
-        pickle.dump(loaded_session, f)
+    save_session(domain_folder, loaded_session)
 
     print(f"💾 [STATE] ➤ Chat model saved in session state at: {session_file}")
 
@@ -485,9 +832,8 @@ async def select_chat_model(
 
 # ---------------------------- 💬 CHAT Endpoint ---------------------------- #
 class ChatRequest(BaseModel):
-    query: str
-    project_name: str
-    conversation_id: Optional[str] = None
+    query: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
+    conversation_id: Optional[str] = Field(default=None, max_length=128)
 
 from fastapi import FastAPI, Request, HTTPException
 from langdetect import detect
@@ -498,22 +844,15 @@ from functools import lru_cache
 
 
 @lru_cache(maxsize=4)
-def _load_metadata_index(index_dir, model_name, faiss_mtime, pickle_mtime):
-    import faiss
-    from langchain_community.embeddings import SentenceTransformerEmbeddings
-    from langchain_community.vectorstores import FAISS
+def _load_metadata_index(
+    index_dir, faiss_mtime,
+    docstore_mtime, mapping_mtime, manifest_mtime
+):
+    manifest = manifest_for_index(index_dir)
 
-    embeddings = _shared_embeddings(model_name)
-    index = faiss.read_index(os.path.join(index_dir, "index.faiss"))
-    with open(os.path.join(index_dir, "index.pkl"), "rb") as f:
-        stored = pickle.load(f)
-    vectorstore = FAISS(
-        embedding_function=embeddings,
-        index=index,
-        docstore=stored["docstore"],
-        index_to_docstore_id=stored["index_to_docstore_id"]
-    )
-    return embeddings, vectorstore
+    embeddings = get_embeddings()
+    store = load_secure_faiss(index_dir, embeddings, manifest)
+    return embeddings, store
 
 
 
@@ -1166,8 +1505,7 @@ def _replace_related_results(answer, urls):
 
 def metadata_chat(
     prompt,
-    domain,
-    conversation_id,
+    conversation_state,
     loaded_session,
     faiss_index_dir,
     metadata_path,
@@ -1256,10 +1594,7 @@ def metadata_chat(
             "table. Do not substitute regular maturity rates for it unless the "
             "user explicitly asks for a comparison. ")
 
-    state_key = (domain, conversation_id)
-
-    with conversation_lock:
-        state = dict(conversation_states.get(state_key, {}))
+    state = dict(conversation_state)
 
     route = route_question_llm(
         question=prompt, records=records, conversation_state=state,
@@ -1279,27 +1614,31 @@ def metadata_chat(
         _stage_data["routing"] = time.perf_counter() - route_started
     _stage_clock = time.perf_counter()
 
-    with conversation_lock:
-        conversation_states[state_key] = route["state"]
+    conversation_state.clear()
+    conversation_state.update(route["state"])
 
     if route["status"] == "out_of_scope":
+        # The out-of-scope branch executes before the ready-route retrieval
+        # query is computed. Use the original user question for this check.
+        # This also avoids invoking translation or retrieval for rejected turns.
         # Card-upgrade requests are in scope even when the router fails to
         # associate 'upgradation' with the metadata's credit-card product.
         # Search indexed evidence instead of immediately returning a fallback.
-        if (re.search(r"\b(?:upgrad\w*)\b", search_question, re.I)
-                and re.search(r"\b(?:credit\s*card|card)\b", search_question, re.I)):
+        if (re.search(r"\b(?:upgrad\w*)\b", prompt, re.I)
+                and re.search(r"\b(?:credit\s*card|card)\b", prompt, re.I)):
             route["status"] = "general"
         else:
-            return _support_fallback(response_language)
+            return scope_redirect(response_language)
 
     if route["status"] == "general":
         from inference import inference_faiss
-        model_name = loaded_session.get("embedding_model_name", "all-MiniLM-L6-v2")
-        faiss_path = os.path.join(faiss_index_dir, "index.faiss")
-        pickle_path = os.path.join(faiss_index_dir, "index.pkl")
         embeddings, vectorstore = _load_metadata_index(
-            faiss_index_dir, model_name, os.stat(faiss_path).st_mtime_ns,
-            os.stat(pickle_path).st_mtime_ns)
+                                      faiss_index_dir,
+                                      os.stat(os.path.join(faiss_index_dir, 'index.faiss')).st_mtime_ns,
+                                      os.stat(os.path.join(faiss_index_dir, 'docstore.json')).st_mtime_ns,
+                                      os.stat(os.path.join(faiss_index_dir, 'mapping.json')).st_mtime_ns,
+                                      os.stat(manifest_for_index(faiss_index_dir)).st_mtime_ns,
+                                  )
         answer = inference_faiss(
             chat_model=loaded_session.get("selected_chat_model"), question=prompt,
             embedding_model_global=embeddings, index=vectorstore.index,
@@ -1307,26 +1646,21 @@ def metadata_chat(
             index_to_docstore_id=vectorstore.index_to_docstore_id,
             chat_history=route["state"].get("history", []),
             custom_instructions=answer_instructions,
-            max_output_tokens=loaded_session.get("max_output_tokens", 1024),
-            top_k=loaded_session.get("top_k", 8),
-            temperature=loaded_session.get("temperature", 0.3))
-        with conversation_lock:
-            latest = conversation_states.get(state_key, {})
-            latest.setdefault("history", [])
-            latest["history"].extend([{"role":"user","content":prompt},
-                                      {"role":"assistant","content":answer}])
-            latest["history"] = latest["history"][-12:]
-            conversation_states[state_key] = latest
+            max_output_tokens=bounded_inference_settings(loaded_session)["max_output_tokens"],
+            top_k=bounded_inference_settings(loaded_session)["top_k"],
+            temperature=bounded_inference_settings(loaded_session)["temperature"])
+        append_chat_turn(conversation_state, prompt, answer)
         return answer
 
     if route["status"] == "recommend":
         from inference import inference_recommendation
-        model_name = loaded_session.get("embedding_model_name", "all-MiniLM-L6-v2")
-        faiss_path = os.path.join(faiss_index_dir, "index.faiss")
-        pickle_path = os.path.join(faiss_index_dir, "index.pkl")
         embeddings, vectorstore = _load_metadata_index(
-            faiss_index_dir, model_name,
-            os.stat(faiss_path).st_mtime_ns, os.stat(pickle_path).st_mtime_ns)
+                                      faiss_index_dir,
+                                      os.stat(os.path.join(faiss_index_dir, 'index.faiss')).st_mtime_ns,
+                                      os.stat(os.path.join(faiss_index_dir, 'docstore.json')).st_mtime_ns,
+                                      os.stat(os.path.join(faiss_index_dir, 'mapping.json')).st_mtime_ns,
+                                      os.stat(manifest_for_index(faiss_index_dir)).st_mtime_ns,
+                                  )
         indexed = indexed_source_urls(vectorstore.docstore)
         candidates = recommendation_candidates(prompt, route["family"], records, indexed_urls=indexed)
         print("[RECOMMEND] Candidates:", [(x['url'], x['product']) for x in candidates[:12]])
@@ -1337,16 +1671,10 @@ def metadata_chat(
             index=vectorstore.index,
             index_to_docstore_id=vectorstore.index_to_docstore_id,
             custom_instructions=answer_instructions,
-            max_output_tokens=loaded_session.get("max_output_tokens", 1024),
-            top_k=loaded_session.get("top_k", 8),
-            temperature=loaded_session.get("temperature", 0.3))
-        with conversation_lock:
-            latest = conversation_states.get(state_key, {})
-            latest.setdefault("history", [])
-            latest["history"].extend([{"role":"user","content":prompt},
-                                       {"role":"assistant","content":answer}])
-            latest["history"] = latest["history"][-12:]
-            conversation_states[state_key] = latest
+            max_output_tokens=bounded_inference_settings(loaded_session)["max_output_tokens"],
+            top_k=bounded_inference_settings(loaded_session)["top_k"],
+            temperature=bounded_inference_settings(loaded_session)["temperature"])
+        append_chat_turn(conversation_state, prompt, answer)
         return answer
 
     if route["status"] != "ready":
@@ -1378,14 +1706,13 @@ def metadata_chat(
             products = specific_ids
 
 
-    model_name = loaded_session.get("embedding_model_name", "all-MiniLM-L6-v2")
-    faiss_path = os.path.join(faiss_index_dir, "index.faiss")
-    pickle_path = os.path.join(faiss_index_dir, "index.pkl")
     embeddings, vectorstore = _load_metadata_index(
-        faiss_index_dir, model_name,
-        os.stat(faiss_path).st_mtime_ns,
-        os.stat(pickle_path).st_mtime_ns
-    )
+                                  faiss_index_dir,
+                                  os.stat(os.path.join(faiss_index_dir, 'index.faiss')).st_mtime_ns,
+                                  os.stat(os.path.join(faiss_index_dir, 'docstore.json')).st_mtime_ns,
+                                  os.stat(os.path.join(faiss_index_dir, 'mapping.json')).st_mtime_ns,
+                                  os.stat(manifest_for_index(faiss_index_dir)).st_mtime_ns,
+                              )
     available_urls = indexed_source_urls(vectorstore.docstore)
 
     # Specific, verified answer pages for a cross-product service question.
@@ -1503,9 +1830,9 @@ def metadata_chat(
             index=vectorstore.index,
             index_to_docstore_id=vectorstore.index_to_docstore_id,
             chat_history=history, custom_instructions=answer_instructions,
-            max_output_tokens=loaded_session.get("max_output_tokens", 1024),
-            top_k=loaded_session.get("top_k", 8),
-            temperature=loaded_session.get("temperature", 0.3)
+            max_output_tokens=bounded_inference_settings(loaded_session)["max_output_tokens"],
+            top_k=bounded_inference_settings(loaded_session)["top_k"],
+            temperature=bounded_inference_settings(loaded_session)["temperature"]
         )
     else:
         answer = inference_selected_urls(
@@ -1517,9 +1844,9 @@ def metadata_chat(
             index=vectorstore.index,
             index_to_docstore_id=vectorstore.index_to_docstore_id,
             chat_history=history, custom_instructions=answer_instructions,
-            max_output_tokens=loaded_session.get("max_output_tokens", 1024),
-            top_k=loaded_session.get("top_k", 8),
-            temperature=loaded_session.get("temperature", 0.3)
+            max_output_tokens=bounded_inference_settings(loaded_session)["max_output_tokens"],
+            top_k=bounded_inference_settings(loaded_session)["top_k"],
+            temperature=bounded_inference_settings(loaded_session)["temperature"]
         )
 
     # Issue 4: related discovery is independent of answer evidence. These
@@ -1565,27 +1892,24 @@ def metadata_chat(
     answer = _replace_related_results(answer, related_urls)
     print("[RELATED PAGES]", related_urls)
 
-    with conversation_lock:
-        latest = conversation_states.get(state_key, {})
-        latest.setdefault("history", [])
-        latest["history"].extend([
-            {"role": "user", "content": prompt},
-            {"role": "assistant", "content": answer}
-        ])
-        latest["history"] = latest["history"][-12:]
-        conversation_states[state_key] = latest
+    append_chat_turn(conversation_state, prompt, answer)
 
     return answer
 
 
 # Lightweight, metadata-grounded typeahead (no model call required).
 @app.get("/suggestions")
-def get_suggestions(q: str, project_name: str):
+def get_suggestions(q: str):
     import difflib
     q = q.strip().lower()[:160]
-    if len(q) < 2 or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", project_name):
+    if len(q) < 2:
         return {"suggestions": []}
-    path = os.path.join(BASE_OUTPUT_DIR, project_name, "metadata.json")
+    project_dir = _au_bank_project_dir()
+    try:
+        index_dir, _ = active_paths(project_dir)
+    except (RuntimeError, ValueError, OSError):
+        return {"suggestions": []}
+    path = os.path.join(index_dir, "metadata.json")
     if not os.path.isfile(path):
         return {"suggestions": []}
     try:
@@ -1604,87 +1928,88 @@ def get_suggestions(q: str, project_name: str):
     except Exception:
         return {"suggestions": []}
 
-# Fetch verified HTML meta descriptions from the same bank host as a related URL.
-@lru_cache(maxsize=2048)
-def _related_page_description(url: str):
-    from urllib.parse import urlsplit
-    from html.parser import HTMLParser
-    import requests
-    class MetaParser(HTMLParser):
-        description = ""
-        title = ""
-        in_title = False
-        def handle_starttag(self, tag, attrs):
-            a = dict(attrs)
-            if tag == "meta" and (a.get("name", "").lower() == "description" or a.get("property", "").lower() == "og:description") and not self.description:
-                self.description = a.get("content", "").strip()
-            if tag == "title": self.in_title = True
-        def handle_endtag(self, tag):
-            if tag == "title": self.in_title = False
-        def handle_data(self, data):
-            if self.in_title: self.title += data
-    try:
-        host = (urlsplit(url).hostname or "").lower()
-        # No arbitrary hosts, private-network destinations or redirects.
-        if not (host == "aubank.in" or host.endswith(".aubank.in") or host == "au.bank.in" or host.endswith(".au.bank.in")):
-            return {"url":url,"title":"","description":""}
-        response = requests.get(url,timeout=3,allow_redirects=False,headers={"User-Agent":"AUra-Metadata/1.0"})
-        if response.status_code != 200 or "text/html" not in response.headers.get("content-type", ""):
-            return {"url":url,"title":"","description":""}
-        parser = MetaParser(); parser.feed(response.text[:180000])
-        return {"url":url,"title":parser.title.strip()[:140],"description":parser.description[:350]}
-    except Exception:
-        return {"url":url,"title":"","description":""}
+def _related_page_descriptions(urls, metadata_path):
+    if not urls:
+        return []
+
+    info = os.stat(metadata_path)
+    records = _load_metadata_cached(metadata_path, info.st_mtime_ns, info.st_size)
+    by_url = {record["url"]: record["summary"] for record in records}
+    return [
+        {"url": url, "title": "", "description": by_url.get(normalize_url(url), "")[:350]}
+        for url in urls[:5]
+    ]
+
 
 @app.post("/chat")
-async def chat_with_bot(payload: ChatRequest, request: Request):
+async def chat_with_bot(payload: ChatRequest, request: Request, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    timings = {}
+    stage_token = _aura_stage_timings.set(timings)
+    try:
+        with chat_sessions.turn(payload.conversation_id) as (conversation_id, state):
+            return _chat_with_conversation(payload.query, request, conversation_id, state, timings)
+    except ConversationBusy as exc:
+        raise HTTPException(status_code=409, detail="Another message is being processed.") from exc
+    finally:
+        _aura_stage_timings.reset(stage_token)
+
+
+def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data):
     _request_started = time.perf_counter()
-    _stage_data = {}
-    _stage_token = _aura_stage_timings.set(_stage_data)
-    _console.print("\n[QUESTION] " + str(payload.query)[:500], flush=True)
-    prompt = payload.query
-    domain = payload.project_name
+    domain_folder = _au_bank_project_dir()
+
     def _record_chat_response(result):
         # All successful /chat response branches pass through this helper.
         save_chat_log(
             question=prompt,
             answer=result.get("response", ""),
             ip=request.client.host if request.client else "unknown",
-            project_name=domain,
+            project_name=AU_BANK_PROJECT,
         )
+        result["conversation_id"] = conversation_id
         return result
-
-    print(f"🧾 [CHAT] ➤ Domain: {domain}, Prompt: {prompt}")
 
     # 🌐 Script-first detection: English acronyms and short inputs stay English.
     detected_lang = detect_input_language(prompt)
+    reply = opening_reply(prompt, detected_lang)
+    if reply is not None:
+        return _record_chat_response({"response": reply, "language": detected_lang, "ctas": [], "related_pages": []})
 
     _console.print(f"[LANGUAGE] {detected_lang}", flush=True)
 
-    domain_folder = os.path.join(BASE_OUTPUT_DIR, domain)
-    session_file = os.path.join(domain_folder, "session_state.pkl")
+    session_file = os.path.join(domain_folder, "session_state.json")
 
     if not os.path.exists(session_file):
         print("⚠️ [CHAT] ➤ Session file not found.")
         raise HTTPException(status_code=400, detail="❌ Session not found. Please preprocess data first.")
 
     try:
-        with open(session_file, "rb") as f:
-            loaded_session = pickle.load(f)
+        loaded_session = load_session(domain_folder)
         print("✅ [CHAT] ➤ Session loaded.")
     except Exception as e:
         print(f"❌ [CHAT] ➤ Failed to load session state: {e}")
         raise HTTPException(status_code=500, detail="❌ Failed to load session state.")
 
+    loaded_session["selected_chat_model"] = validate_chat_model(
+        loaded_session.get("selected_chat_model")
+    )
+
+    # Snapshot one immutable published release for the entire request.
+    try:
+        faiss_index_dir, active_manifest = active_paths(domain_folder)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail="Knowledge base unavailable") from exc
+    metadata_path = os.path.join(faiss_index_dir, "metadata.json")
+
     # Specialized factual routes avoid the 3-5 serial LLM calls of generic RAG.
-    if os.path.isfile(os.path.join(domain_folder, "metadata.json")) and (
+    if os.path.isfile(metadata_path) and (
             _is_lea_query(prompt) or _is_branch_count_query(prompt)):
         t0 = time.perf_counter()
         special = _source_grounded_special_answer(prompt, loaded_session, detected_lang,
-                    os.path.join(domain_folder, "faiss_index"))
+                    faiss_index_dir)
         print(f"[PERFORMANCE] Special-source answer: {time.perf_counter()-t0:.2f}s")
-        return _record_chat_response({"response": clean_customer_text(finalize_answer(special, prompt, detected_lang)), "language": detected_lang,
-                "conversation_id": payload.conversation_id or str(uuid.uuid4())})
+        return _record_chat_response({"response": clean_customer_text(finalize_answer(special, prompt, detected_lang)), "language": detected_lang})
 
     # Official support details are deterministic; do not depend on the model
     # extracting email addresses from the scraped Contact Us page.
@@ -1693,7 +2018,6 @@ async def chat_with_bot(payload: ChatRequest, request: Request):
             "response": clean_customer_text(finalize_answer(
                 _official_contact_answer(prompt), prompt, detected_lang)),
             "language": detected_lang,
-            "conversation_id": payload.conversation_id or str(uuid.uuid4()),
             "ctas": [],
             # Contact questions take this deterministic fast path rather than
             # metadata_chat(), so they must populate the sidebar explicitly.
@@ -1709,16 +2033,14 @@ async def chat_with_bot(payload: ChatRequest, request: Request):
     # It does not block a legitimate banking question containing an expletive.
     guarded = conversational_guardrail(prompt, detected_lang)
     if guarded is not None:
-        return _record_chat_response({"response": guarded, "language": detected_lang,
-                "conversation_id": payload.conversation_id or str(uuid.uuid4())})
+        return _record_chat_response({"response": guarded, "language": detected_lang})
 
     # Natural social exchanges bypass retrieval and its generic banking fallback.
     if is_casual_social(prompt):
         social_reply = conversational_social_reply(
             prompt, loaded_session.get("selected_chat_model"), detected_lang)
         if social_reply:
-            return _record_chat_response({"response": strip_social_links(social_reply), "language": detected_lang,
-                    "conversation_id": payload.conversation_id or str(uuid.uuid4())})
+            return _record_chat_response({"response": strip_social_links(social_reply), "language": detected_lang})
 
     # Social conversation is handled by the selected LLM, before RAG.
     # This intentionally does not depend on a hardcoded greeting list.
@@ -1728,36 +2050,21 @@ async def chat_with_bot(payload: ChatRequest, request: Request):
             prompt, re.I):
         greeting = validate_greeting(prompt) if not is_casual_social(prompt) else None
         if greeting:
-            return _record_chat_response({"response": greeting, "language": detected_lang,
-                    "conversation_id": payload.conversation_id or str(uuid.uuid4())})
+            return _record_chat_response({"response": greeting, "language": detected_lang})
         social_reply = conversational_social_reply(
             prompt, loaded_session.get("selected_chat_model"), detected_lang)
         if social_reply is not None:
             return _record_chat_response({
                 "response": strip_social_links(social_reply),
                 "language": detected_lang,
-                "conversation_id": payload.conversation_id or str(uuid.uuid4())
             })
 
-    metadata_path = os.path.join(
-        domain_folder, "metadata.json"
-    )
-
     if os.path.isfile(metadata_path):
-        conversation_id = (
-            payload.conversation_id or str(uuid.uuid4())
-        )
-
-        faiss_index_dir = os.path.join(
-            domain_folder, "faiss_index"
-        )
-
         try:
             _metadata_started = time.perf_counter()
             response = metadata_chat(
                 prompt=prompt,
-                domain=domain,
-                conversation_id=conversation_id,
+                conversation_state=state,
                 loaded_session=loaded_session,
                 faiss_index_dir=faiss_index_dir,
                 metadata_path=metadata_path,
@@ -1776,82 +2083,64 @@ async def chat_with_bot(payload: ChatRequest, request: Request):
             related_section = re.split(r"(?im)^\s*Related search results\s*:\s*$", response, maxsplit=1)
             related_urls = (re.findall(r"https?://[^\s<>]+", related_section[1])
                             if len(related_section) > 1 else [])
+            related_urls = list(dict.fromkeys(url for url in related_urls if is_approved_source_url(url)))
             ctas = _contextual_ctas(prompt, related_urls)
-            _final_response = clean_customer_text(finalize_answer(response, prompt, detected_lang))
+            _final_response = clean_customer_text(finalize_answer(related_section[0].rstrip(), prompt, detected_lang))
             _console.print("[TIMINGS] " + " | ".join(
                 f"{key}={seconds:.3f}s" for key, seconds in _stage_data.items()
                 if key != "metadata_pipeline"
             ) + f" | total={time.perf_counter() - _request_started:.3f}s", flush=True)
-            _console.print("[RESPONSE] " + re.split(r"(?im)^\s*Related search results\s*:\s*$", _final_response, maxsplit=1)[0][:4000], flush=True)
-            _aura_stage_timings.reset(_stage_token)
             return _record_chat_response({
                 "response": _final_response,
                 "language": detected_lang,
-                "conversation_id": conversation_id,
                 "ctas": ctas,
-                "related_pages": [_related_page_description(url) for url in list(dict.fromkeys(related_urls))[:5]]
+                "related_pages": _related_page_descriptions(related_urls, metadata_path)
             })
         
 
+        except (BudgetConfigurationError, BudgetExceeded, ProviderConfigurationError):
+            raise
         except Exception as e:
-            _console.print("[ERROR] Metadata chat:", str(e), flush=True)
+            _logging.getLogger(__name__).warning("Metadata chat failed (%s)", type(e).__name__)
             raise HTTPException(
                 status_code=500,
                 detail="Metadata chat processing failed."
             )
 
-    messages = loaded_session.get("messages", [])
-    embedding_model = loaded_session.get("embedding_model_global", None)
-    selected_vectordb = loaded_session.get("selected_vectordb", "FAISS")
+    messages = state.get("history", [])
+    embedding_model = get_embeddings()
     selected_chat_model = loaded_session.get("selected_chat_model", None)
     custom_prompt = (loaded_session.get("custom_prompt") or "") + "\n" + answer_language_instruction(detected_lang, prompt)
-    top_k = loaded_session.get("top_k", 8)
-    temperature = loaded_session.get("temperature", 0.3)
-
-    faiss_index_dir = os.path.join(domain_folder, "faiss_index")
-    retriever = await rebuild_faiss_retriever(faiss_index_dir)
-    print("📦 [CHAT] ➤ Retriever rebuilt.")
-
-    if not retriever:
-        print("❌ [CHAT] ➤ Retriever not found.")
-        raise HTTPException(status_code=500, detail="Retriever not available. Please preprocess data again.")
-
-    try:
-        docs = retriever.get_relevant_documents(prompt)
-        print(f"🔍 [DEBUG] ➤ Retrieved {len(docs)} documents for query.")
-        for i, doc in enumerate(docs):
-            snippet = doc.page_content[:200].replace('\n', ' ')
-            print(f"📄 Doc {i+1}: {snippet}...")
-    except Exception as e:
-        print(f"❌ [DEBUG] ➤ Document retrieval failed: {e}")
-
-    messages.append({"role": "user", "content": prompt})
+    top_k = bounded_inference_settings(loaded_session)["top_k"]
+    temperature = bounded_inference_settings(loaded_session)["temperature"]
 
     try:
         print("🧠 [INFERENCE] ➤ Calling inference engine...")
-        response = inference(
-            selected_vectordb,
+        response = inference_from_faiss(
             selected_chat_model,
             prompt,
             embedding_model,
             messages,
+            index_dir=faiss_index_dir,
+            manifest=active_manifest,
             custom_instructions=custom_prompt,
-            faiss_index_dir=faiss_index_dir,
-            max_output_tokens=loaded_session.get("max_output_tokens", 1024),
+            max_output_tokens=bounded_inference_settings(loaded_session)["max_output_tokens"],
             top_k=top_k,
             temperature=temperature
         )
         print("✅ [INFERENCE] ➤ Response generated.")
-        messages.append({"role": "assistant", "content": response})
+        append_chat_turn(state, prompt, response)
 
         return _record_chat_response({
             "response": clean_customer_text(finalize_answer(response, prompt, detected_lang)),
             "language": detected_lang
         })
 
+    except (BudgetConfigurationError, BudgetExceeded, ProviderConfigurationError):
+        raise
     except Exception as e:
-        print(f"❌ [INFERENCE] ➤ Inference error: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Inference error: {str(e)}")
+        _logging.getLogger(__name__).warning("Chat inference failed (%s)", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Chat processing failed.") from e
 
 # Shared theme is stored per project, not in a browser.
 THEME_FIELDS = (
@@ -1860,29 +2149,16 @@ THEME_FIELDS = (
 )
 
 
-def _safe_project_folder(project_name: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,150}", project_name or "") or project_name in (".", ".."):
-        raise HTTPException(status_code=400, detail="Invalid project name")
-    return os.path.join(BASE_OUTPUT_DIR, project_name)
-
-
 class ThemeUpdate(BaseModel):
-    project_name: str
     theme: dict
 
 
 @app.put("/project_theme")
 async def update_project_theme(
     payload: ThemeUpdate,
-    x_theme_admin_key: Optional[str] = Header(default=None),
+    admin: bool = Depends(require_admin),
 ):
-    expected_key = os.getenv("THEME_ADMIN_KEY")
-    if not expected_key:
-        raise HTTPException(status_code=503, detail="THEME_ADMIN_KEY is not configured")
-    if not x_theme_admin_key or not hmac.compare_digest(x_theme_admin_key, expected_key):
-        raise HTTPException(status_code=403, detail="Unauthorized theme update")
-
-    project_dir = _safe_project_folder(payload.project_name)
+    project_dir = _au_bank_project_dir()
     if not os.path.isdir(project_dir):
         raise HTTPException(status_code=404, detail="Project does not exist")
 
@@ -1907,26 +2183,22 @@ async def update_project_theme(
 
 
 @app.get("/get_config")
-async def get_config(project_name: str = "local_upload"):
-    import os
-    import pickle
-
-    domain_folder = _safe_project_folder(project_name)
-    session_file = os.path.join(domain_folder, "session_state.pkl")
+async def get_config():
+    domain_folder = _au_bank_project_dir()
+    session_file = os.path.join(domain_folder, "session_state.json")
 
     if not os.path.exists(session_file):
         return JSONResponse(
             status_code=404,
-            content={"error": "Config not found for this project_name"},
+            content={"error": "Chatbot configuration not found"},
         )
 
     try:
-        with open(session_file, "rb") as f:
-            session_data = pickle.load(f)
-    except Exception as e:
+        session_data = load_session(domain_folder)
+    except Exception:
         return JSONResponse(
             status_code=500,
-            content={"error": f"Failed to read session state: {str(e)}"},
+            content={"error": "Failed to read session state."},
         )
 
     saved_theme = None
@@ -1942,32 +2214,23 @@ async def get_config(project_name: str = "local_upload"):
         "theme": saved_theme,
         "chatbot_title": session_data.get("chatbot_title", "AI Chat Assistant"),
         "initial_message": session_data.get("initial_message", "Hello! 👋 How can I help you today?"),
-        "custom_prompt": session_data.get("custom_prompt", ""),
-        "chat_model": session_data.get("selected_chat_model", ""),
-        "max_output_tokens": session_data.get("max_output_tokens", 1024),
-        "top_k":session_data.get("top_k"),
-        "temperature":session_data.get("temperature"),
         "quick_questions": session_data.get("quick_questions", [])  # NEW
     }
 
 
-@app.post("/reset")
-async def reset_chat():
-    session_state.update({
-        "retriever": None,
-        "preprocessing_done": False,
-        "index": None,
-        "docstore": None,
-        "embedding_model_global": None,
-        "messages": []
-    })
-    print("🔄 [RESET] ➤ Chat session reset.")
-    return {"message": "Session reset successfully."}
+class ChatReset(BaseModel):
+    conversation_id: Optional[str] = Field(default=None, max_length=128)
 
-@app.get("/")
-def read_root():
-    return {"message": "Hello, World!"}
+
+@app.post("/reset")
+async def reset_chat(response: Response, payload: Optional[ChatReset] = None):
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "message": "Session reset successfully.",
+        "session_id": chat_sessions.reset(payload.conversation_id if payload else None),
+    }
+
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", 8000))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    uvicorn.run(app, host="0.0.0.0", port=port, proxy_headers=False)

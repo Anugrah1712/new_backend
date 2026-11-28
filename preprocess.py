@@ -1,36 +1,29 @@
+from embedding_policy import get_embeddings
+from metadata_router import is_approved_source_url, normalize_url
 #preprocess.py
 
 from PyPDF2 import PdfReader
+from PyPDF2.errors import PyPdfError
 from docx import Document as DocxDocument
+from docx.opc.exceptions import OpcError
+from lxml.etree import XMLSyntaxError
+from zipfile import BadZipFile, ZipFile
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.documents import Document as LangchainDocument
 from fastapi import UploadFile
-from dotenv import load_dotenv
 from io import BytesIO
 import os
-import pickle
-import hashlib
-import numpy as np
 import re
-from typing import Union
 import sys
 import sqlite3
-import faiss
-from langchain_community.embeddings import SentenceTransformerEmbeddings
 from langchain_community.vectorstores import FAISS
-from langchain_community.docstore.in_memory import InMemoryDocstore
 
 
 # Fix for FAISS SQLite dependency in some environments
 sys.modules["sqlite3"] = sqlite3
 
-load_dotenv()
-
-
-def _normalize_for_hash(text):
-    """Collapses whitespace/case so near-identical chunks (same sidebar,
-    slightly different trailing spaces/newlines) hash the same."""
-    return " ".join(text.split()).lower()
+MAX_DOCUMENT_CHARS = 8_000_000
+MAX_DOCUMENT_CHUNKS = 25_000
 
 
 # NEW: uploaded PDFs/DOCX often contain URLs inline in their text (e.g. a
@@ -70,10 +63,7 @@ def _strip_boilerplate_urls(per_page_urls, min_pages=3, frequency_threshold=0.5)
     document inherits the SAME footer link(s) as its `source_urls`
     metadata — and the chatbot ends up citing that one irrelevant footer
     page after every single answer, no matter what the answer is actually
-    about. This mirrors webscrape.py's _strip_repeated_boilerplate_lines,
-    which solves the identical problem for scraped web pages: a URL/line
-    that repeats across most pages is boilerplate, not content, regardless
-    of what produced it.
+    about. URLs that repeat across most pages are treated as boilerplate.
     """
     total_pages = len(per_page_urls)
     if total_pages < min_pages:
@@ -90,33 +80,7 @@ def _strip_boilerplate_urls(per_page_urls, min_pages=3, frequency_threshold=0.5)
     if not boilerplate:
         return per_page_urls
 
-    print(f"[URL DEDUP] ➤ Dropped {len(boilerplate)} boilerplate URL(s) repeated on "
-          f"≥{int(frequency_threshold * 100)}% of {total_pages} page(s): {sorted(boilerplate)}")
-
     return [[u for u in urls if u not in boilerplate] for urls in per_page_urls]
-
-
-def _is_link_list_chunk(text, max_line_len=40, min_lines=4, threshold=0.7):
-    """Heuristic for nav/sidebar 'Related Links' style blocks: mostly short
-    lines with no sentence-ending punctuation. These carry navigation value,
-    not article content, and — because the same sidebar repeats verbatim
-    across every page in a category (all loan pages, all card pages, etc.)
-    — they flood the vector store with near-duplicate, keyword-dense chunks
-    that out-rank the one real content chunk on any topical query.
-
-    This is deliberately per-page-category robust: unlike the crawler's
-    cross-page frequency stripper (which only catches lines repeated on
-    >50% of ALL pages site-wide), this catches link-list *shape* regardless
-    of what fraction of pages it appears on.
-    """
-    lines = [l.strip() for l in text.split("\n") if l.strip()]
-    if len(lines) < min_lines:
-        return False
-    short_no_punct = sum(
-        1 for l in lines
-        if len(l) <= max_line_len and not l.rstrip().endswith((".", "!", "?", ":"))
-    )
-    return (short_no_punct / len(lines)) >= threshold
 
 
 def _dedupe_urls(urls):
@@ -125,7 +89,7 @@ def _dedupe_urls(urls):
     seen = set()
     for url in urls or []:
         url = (url or "").strip().rstrip('.,;:!?')
-        if url and url not in seen:
+        if is_approved_source_url(url) and url not in seen:
             seen.add(url)
             out.append(url)
     return out
@@ -203,6 +167,8 @@ def _append_document_chunks(output_docs, text_splitter, text, base_metadata, url
         if relevant_urls:
             metadata["source_urls"] = _dedupe_urls(relevant_urls)
 
+        if len(output_docs) >= MAX_DOCUMENT_CHUNKS:
+            raise DocumentProcessingError("The upload exceeds the document chunk limit.")
         output_docs.append(LangchainDocument(page_content=chunk, metadata=metadata))
 
 
@@ -253,8 +219,8 @@ def _build_docx_sections(docx):
 
             if match:
                 flush()
-                from metadata_router import normalize_url
-                current_url = normalize_url(match.group(1))
+                heading_url = match.group(1)
+                current_url = normalize_url(heading_url) if is_approved_source_url(heading_url) else None
                 current_lines = []
                 mode = None
                 continue
@@ -278,10 +244,6 @@ def _build_docx_sections(docx):
 
         flush()
 
-        print(
-            f"[DOCX] Structured export detected: "
-            f"{len(sections)} URL-owned sections."
-        )
         return sections
 
     # Fallback: preserve existing behavior for normal DOCX uploads.
@@ -324,53 +286,72 @@ def _build_docx_sections(docx):
     flush_generic()
     return sections
 
-# Preprocess uploaded files + scraped data into text chunks
-async def preprocess_text(files: list[Union[str, 'UploadFile']], size, overlap, scraped_data=None):
+class DocumentProcessingError(ValueError):
+    pass
+
+
+def _read_docx(file_object):
+    try:
+        with ZipFile(file_object) as package:
+            parts = package.infolist()
+            names = {part.filename for part in parts}
+            if len(parts) > 2048 or sum(part.file_size for part in parts) > 128 * 1024 * 1024:
+                raise DocumentProcessingError("DOCX package exceeds expansion limits.")
+            if (
+                len(names) != len(parts)
+                or not {"[Content_Types].xml", "word/document.xml"} <= names
+                or "word/vbaproject.bin" in {name.lower() for name in names}
+                or any(part.flag_bits & 1 for part in parts)
+            ):
+                raise DocumentProcessingError("Unsupported DOCX package.")
+            if any(part.file_size > 32 * 1024 * 1024 for part in parts):
+                raise DocumentProcessingError("DOCX package part exceeds the expansion limit.")
+        file_object.seek(0)
+        return DocxDocument(file_object)
+    except DocumentProcessingError:
+        raise
+    except (BadZipFile, OpcError, XMLSyntaxError, KeyError, ValueError, NotImplementedError) as exc:
+        raise DocumentProcessingError("Unable to read DOCX document.") from exc
+
+
+def _read_pdf_pages(file_object):
+    try:
+        reader = PdfReader(file_object)
+        if reader.is_encrypted:
+            raise DocumentProcessingError("Encrypted PDFs are not supported.")
+        if len(reader.pages) > 2000:
+            raise DocumentProcessingError("PDF exceeds the page limit.")
+        result = []
+        total_chars = 0
+        for page in reader.pages:
+            text = page.extract_text() or ""
+            total_chars += len(text)
+            if total_chars > MAX_DOCUMENT_CHARS:
+                raise DocumentProcessingError("PDF exceeds the extracted text limit.")
+            cleaned_text = "\n".join(line.strip() for line in text.splitlines() if line.strip())
+            urls = _dedupe_urls(_extract_urls(cleaned_text) + _extract_pdf_annotation_urls(page))
+            result.append((cleaned_text, urls))
+        return result
+    except DocumentProcessingError:
+        raise
+    except (PyPdfError, KeyError, ValueError) as exc:
+        raise DocumentProcessingError("Unable to read PDF document.") from exc
+
+
+async def preprocess_text(files: list[UploadFile], size, overlap):
     docs = []
     text_splitter = RecursiveCharacterTextSplitter(chunk_size=size, chunk_overlap=overlap)
 
-    for file in files or []:
-        # Handle FastAPI UploadFile
-        if hasattr(file, "filename") and hasattr(file, "read"):
-            filename = file.filename
-            contents = await file.read()
-            file_object = BytesIO(contents)
-
-        # Handle file path as str
-        elif isinstance(file, str):
-            filename = os.path.basename(file)
-            with open(file, "rb") as f:
-                contents = f.read()
-            file_object = BytesIO(contents)
-        else:
-            continue
-
+    for file in files:
+        filename = file.filename
+        file_object = BytesIO(await file.read())
         lower_name = filename.lower()
 
         # ---------------- PDF ----------------
         if lower_name.endswith(".pdf"):
-            reader = PdfReader(file_object)
-            pdf_pages = []
-
-            # First collect URLs page-by-page so repeated header/footer links can
-            # be removed across the document before any metadata is attached.
-            for page_num, page in enumerate(reader.pages, start=1):
-                page_text = page.extract_text() or ""
-                # Keep paragraph/line boundaries for better RecursiveCharacterTextSplitter
-                # behavior instead of collapsing the entire page to one line.
-                cleaned_text = "\n".join(
-                    line.strip() for line in page_text.splitlines() if line.strip()
-                )
-                visible_urls = _extract_urls(cleaned_text)
-                annotation_urls = _extract_pdf_annotation_urls(page)
-                page_urls = _dedupe_urls(visible_urls + annotation_urls)
-                pdf_pages.append((page_num, cleaned_text, page_urls))
-
-            filtered_url_lists = _strip_boilerplate_urls(
-                [urls for _, _, urls in pdf_pages]
-            )
-
-            for (page_num, cleaned_text, _), page_urls in zip(pdf_pages, filtered_url_lists):
+            pdf_pages = _read_pdf_pages(file_object)
+            filtered_url_lists = _strip_boilerplate_urls([urls for _, urls in pdf_pages])
+            for page_num, ((cleaned_text, _), page_urls) in enumerate(zip(pdf_pages, filtered_url_lists)):
                 if not cleaned_text.strip():
                     continue
 
@@ -390,10 +371,11 @@ async def preprocess_text(files: list[Union[str, 'UploadFile']], size, overlap, 
 
         # ---------------- DOCX ----------------
         elif lower_name.endswith(".docx"):
-            docx = DocxDocument(file_object)
+            docx = _read_docx(file_object)
             sections = _build_docx_sections(docx)
 
-            print(f"[DOCX] ➤ {filename}: built {len(sections)} logical source section(s).")
+            if sum(len(text) for text, _ in sections) > MAX_DOCUMENT_CHARS:
+                raise DocumentProcessingError("DOCX exceeds the extracted text limit.")
             for section_num, (section_text, section_urls) in enumerate(sections, start=1):
                 base_metadata = {
                     "source_type": "document",
@@ -405,152 +387,27 @@ async def preprocess_text(files: list[Union[str, 'UploadFile']], size, overlap, 
                 )
 
         else:
-            print(f"⚠️ [PREPROCESS] Unsupported document type skipped: {filename}")
+            raise DocumentProcessingError("Unsupported document type.")
 
-    print(f"📄 Total document-based chunks before scraped data: {len(docs)}")
-    print("🧩 First 5 extracted docs:")
-    for i, d in enumerate(docs[:5]):
-        print(f"{i+1}. {d.page_content[:100]}...")
-        print(f"   metadata={d.metadata}")
-
-    # ---------------- Scraped web data ----------------
-    if scraped_data:
-        seen_hashes = set()
-        dropped_dupes = 0
-        dropped_linklists = 0
-
-        if isinstance(scraped_data, str):
-            for chunk in scraped_data.split("\n\n"):
-                chunk = chunk.strip()
-                if not chunk:
-                    continue
-                if _is_link_list_chunk(chunk):
-                    dropped_linklists += 1
-                    continue
-                chunk_hash = hashlib.sha256(_normalize_for_hash(chunk).encode("utf-8")).hexdigest()
-                if chunk_hash in seen_hashes:
-                    dropped_dupes += 1
-                    continue
-                seen_hashes.add(chunk_hash)
-                _append_document_chunks(
-                    docs,
-                    text_splitter,
-                    chunk,
-                    {"source_type": "web", "source_url": None},
-                    [],
-                )
-
-        elif isinstance(scraped_data, list):
-            for item in scraped_data:
-                if not (isinstance(item, dict) and "full_text" in item):
-                    continue
-
-                url = item.get("url")
-                raw_chunks = [
-                    chunk.strip()
-                    for chunk in item["full_text"].split("\n\n")
-                    if chunk.strip()
-                ]
-
-                for chunk in raw_chunks:
-                    if _is_link_list_chunk(chunk):
-                        dropped_linklists += 1
-                        continue
-
-                    chunk_hash = hashlib.sha256(_normalize_for_hash(chunk).encode("utf-8")).hexdigest()
-                    if chunk_hash in seen_hashes:
-                        dropped_dupes += 1
-                        continue
-                    seen_hashes.add(chunk_hash)
-
-                    # Scraped pages already have a canonical source_url. Keep that
-                    # one-to-one page ownership unchanged.
-                    base_metadata = {"source_type": "web", "source_url": url}
-                    for split_chunk in text_splitter.split_text(chunk):
-                        if split_chunk.strip():
-                            docs.append(LangchainDocument(
-                                page_content=split_chunk,
-                                metadata=dict(base_metadata),
-                            ))
-
-        print(f"🧹 [DEDUP] ➤ Dropped {dropped_linklists} link-list-shaped chunks "
-              f"and {dropped_dupes} exact/near-duplicate chunks from scraped data.")
-
-    docs = [d for d in docs if d.page_content.strip()]
+    if not docs:
+        raise DocumentProcessingError("The documents contain no extractable text.")
     return docs
 
-# Main entrypoint to support multiple vector DBs
-async def preprocess_vectordbs(
-    doc_files, embedding_model_name, chunk_size, chunk_overlap, scraped_data,
-    selected_vectordb, persist_directory=None
+
+async def stage_faiss_documents(
+    doc_files, chunk_size, chunk_overlap, staging_directory,
 ):
-    print(f"[INFO] Preprocessing for vector DB: {selected_vectordb}")
+    from faiss_manager import write_faiss_staging
 
-    # ✅ Check: if both PDF and scraped data are missing, raise error
-    if not doc_files and not scraped_data:
-        raise ValueError("No documents or scraped content to process.")
+    if not doc_files:
+        raise ValueError("At least one document is required")
+    if not staging_directory:
+        raise ValueError("Explicit staging directory required")
 
-    texts = await preprocess_text(doc_files, chunk_size, chunk_overlap, scraped_data)
-    print(f"[DEBUG] Number of documents/chunks: {len(texts)}")
-    for i, doc in enumerate(texts[:10]):  # Check the first 10 chunks
-        print(f"[DEBUG] Chunk {i+1} content preview: {repr(doc.page_content[:100])}")
-        if not doc.page_content.strip():
-            print(f"[WARNING] Chunk {i+1} is empty or whitespace!")
+    texts = await preprocess_text(doc_files, chunk_size, chunk_overlap)
+    vectorstore = FAISS.from_documents(texts, get_embeddings())
+    write_faiss_staging(vectorstore, staging_directory)
 
-    print(f"[INFO] Initializing embedding model: {embedding_model_name}")
-    embedding_model = SentenceTransformerEmbeddings(model_name=embedding_model_name)
-    embedding_vector = embedding_model.embed_query("test")
-    # print("Embedding dimension:", len(embedding_vector))
-
-    if selected_vectordb == "FAISS":
-        print("[INFO] Building FAISS vectorstore...")
-        print(f"[INFO] Total document chunks: {len(texts)}")
-        for i, doc in enumerate(texts):
-            if not doc.page_content.strip():
-                print(f"[⚠️] Empty content at chunk {i}")
-            else:
-                print(f"[✅] Chunk {i} preview: {doc.page_content[:80]}...")
-
-        # ✅ Rebuild from scratch
-        vectorstore = FAISS.from_documents(texts, embedding_model)
-
-        if persist_directory:
-            print(f"[INFO] Saving FAISS index manually to: {persist_directory}")
-            os.makedirs(persist_directory, exist_ok=True)
-
-            # Save FAISS index
-            faiss.write_index(vectorstore.index, os.path.join(persist_directory, "index.faiss"))
-
-            # Save docstore and mapping
-            with open(os.path.join(persist_directory, "index.pkl"), "wb") as f:
-                pickle.dump({
-                    "docstore": vectorstore.docstore,
-                    "index_to_docstore_id": vectorstore.index_to_docstore_id
-                }, f)
-
-            # ✅ DEBUG: Confirm docstore validity
-            print("✅ Number of documents in docstore:", len(vectorstore.docstore._dict))
-            print("✅ Sample docstore entries:")
-            for i, (k, v) in enumerate(vectorstore.docstore._dict.items()):
-                print(f"  {i+1}. Key: {k} → Content: {v.page_content[:100] if v else 'None'}")
-                if i >= 4: break  # print first 5 only
-
-            retriever = vectorstore.as_retriever()
-            print("[INFO] FAISS vectorstore ready.")
-            return (
-                vectorstore.index,
-                vectorstore.docstore,
-                vectorstore.index_to_docstore_id,
-                vectorstore,
-                retriever,
-                embedding_model,
-                None,  # pinecone_index_name
-                None,  # vs
-                None   # qdrant_client
-            )
-
-    # ❌ Unsupported DB case
-    raise ValueError(f"[ERROR] Unsupported vector DB selected: {selected_vectordb}")
 
 # LEA PDF ships with the backend and is read directly by main.py for LEA
 # questions. This avoids rebuilding the large FAISS index just for one PDF.

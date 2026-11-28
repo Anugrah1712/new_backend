@@ -11,6 +11,8 @@ def contextual_opening(question, language='en'):
     q = _norm(question)
     if language != 'en':
         return ''  # Let the multilingual response model express empathy naturally.
+    if re.search(r"\b(?:raise|file|make|lodge|submit) (?:a|my) complaint\b", q):
+        return "I’m sorry to hear something went wrong."
     if re.search(r"\b(birthday|bday|b-day)\b", q):
         return "Happy birthday! 🎉 Wishing you a wonderful day."
     if re.search(r"\b(wedding|getting married|marriage ceremony)\b", q) and re.search(r"\b(my|i am|i'm|our)\b", q):
@@ -31,7 +33,7 @@ def finalize_answer(answer, question, language='en', substantive=True):
         return answer
     # Avoid double greetings when the model already acknowledges the milestone.
     opener = contextual_opening(question, language)
-    if opener and not re.search(r'(?i)\b(happy birthday|congratulations|sorry you|understand how frustrating)\b', body[:220]):
+    if opener and not re.search(r'(?i)\b(happy birthday|congratulations|sorry you|sorry to hear|understand how frustrating)\b', body[:220]):
         body = opener + '\n\n' + body
     if substantive and 'disclaimer:' not in body.lower():
         body += '\n\n' + DISCLAIMER
@@ -60,6 +62,26 @@ _SOCIAL = re.compile(
 def is_casual_social(question):
     q = str(question or '').strip()
     return bool(_SOCIAL.fullmatch(q)) and not _BANKING_WORDS.search(q)
+
+
+def scope_redirect(language):
+    if language == "hi":
+        return "मैं AU Bank के खातों, कार्ड, जमा और लोन से जुड़े सवालों में मदद कर सकता हूँ। आप क्या जानना चाहेंगे?"
+    if language == "hi-Latn":
+        return "Main AU Bank ke accounts, cards, deposits aur loans ke sawalon mein madad kar sakta hoon. Aap kya jaanna chahenge?"
+    return "I can help with AU Bank questions about accounts, cards, deposits, and loans. What would you like to know?"
+
+
+def opening_reply(question, language):
+    q = _norm(question)
+    if not _BANKING_WORDS.search(q) and re.search(
+        r"\b(?:(?:make|get|bring|brew)\s+(?:me\s+)?|where(?:'s| is)\s+)"
+        r"(?:(?:a|my|some|the)\s+)?(?:cup\s+of\s+)?(?:coffee|tea)\b", q
+    ):
+        return scope_redirect(language)
+    if re.fullmatch(r"(?:i have|i would like to (?:raise|make|file)|i (?:want|need) to (?:raise|make|file)) a complaint(?: (?:about|with) au bank)?[.!?]*", q):
+        return "I’m sorry to hear something went wrong. Could you tell me what happened so I can guide you to the right support?"
+    return None
 
 def conversational_guardrail(question, language='en'):
     """Handle standalone insults consistently; don't override real banking help requests."""

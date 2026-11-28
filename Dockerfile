@@ -1,84 +1,48 @@
-FROM ubuntu:22.04
+FROM python:3.10-slim-bookworm
 
-# Set non-interactive mode for apt
-ENV DEBIAN_FRONTEND=noninteractive
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1
 
-# Install Python 3.10, pip, and system dependencies
-RUN apt-get update && apt-get install -y \
-    software-properties-common \
-    build-essential \
-    curl \
-    wget \
-    unzip \
-    git \
-    lsb-release \
-    gnupg \
-    ca-certificates \
-    tzdata \
-    libssl-dev \
-    libffi-dev \
-    libxml2-dev \
-    libxslt-dev \
-    libjpeg-dev \
-    zlib1g-dev \
-    libglib2.0-0 \
-    libnss3 \
-    libgconf-2-4 \
-    libatk1.0-0 \
-    libatk-bridge2.0-0 \
-    libxss1 \
-    libasound2 \
-    libx11-xcb1 \
-    libxcomposite1 \
-    libxdamage1 \
-    libxrandr2 \
-    libgbm-dev \
-    libxshmfence-dev \
-    fonts-liberation \
-    libappindicator1 \
-    libappindicator3-1 \
-    xdg-utils \
-    && add-apt-repository ppa:deadsnakes/ppa -y \
-    && apt-get update && apt-get install -y python3.10 python3.10-dev python3-pip \
-    && apt-get clean \
+# FAISS uses OpenMP. HTTPS providers and model downloads need CA certificates.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Set Python 3.10 as default
-RUN update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.10 1
-
-# Confirm Python version
-RUN python3 --version && pip3 --version
-
-# Set working directory
 WORKDIR /app
+COPY requirements.txt ./
 
-# Copy requirements and install Python dependencies
-COPY requirements.txt .
+# Install CPU PyTorch before resolving the application dependencies.
+RUN python -m pip install --index-url https://download.pytorch.org/whl/cpu torch \
+    && python -m pip install -r requirements.txt \
+    && python -m pip check \
+    && python -c 'import torch; import faiss; assert torch.version.cuda is None'
 
-RUN pip3 install --upgrade pip
-RUN pip3 install --no-cache-dir -r requirements.txt
+RUN groupadd --gid 10001 appgroup \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser \
+    && install -d -o 10001 -g 10001 -m 0750 \
+        /data/runtime \
+        /data/runtime/projects \
+        /data/runtime/cache \
+        /data/runtime/tmp \
+    && install -d -o 10001 -g 10001 -m 0700 /data/runtime/kb_admin_state
 
-# Install Playwright and browsers
-RUN pip3 install playwright && playwright install --with-deps
+ENV ADMIN_ALLOWED_CIDRS="" \
+    BASE_OUTPUT_DIR=/data/runtime/projects \
+    KB_STATE_DIR=/data/runtime/kb_admin_state \
+    DB_PATH=/data/runtime/chatlog.db \
+    CHAT_QUOTA_DB=/data/runtime/chat_daily_quota.sqlite3 \
+    MODEL_BUDGET_DB=/data/runtime/model_budget.sqlite3 \
+    HOME=/home/appuser \
+    TMPDIR=/data/runtime/tmp \
+    XDG_CACHE_HOME=/data/runtime/cache \
+    HF_HOME=/data/runtime/cache/huggingface \
+    SENTENCE_TRANSFORMERS_HOME=/data/runtime/cache/sentence_transformers
 
-# Install Scrapy and Scrapy-Splash
-RUN pip3 install scrapy scrapy-splash
+COPY --chown=0:0 *.py lea_source.txt ./
+RUN chmod 0444 /app/*.py /app/lea_source.txt
 
-# Install FastText and download its model
-RUN pip3 install fasttext
-RUN wget https://dl.fbaipublicfiles.com/fasttext/supervised-models/lid.176.ftz
-
-# Create directory for SQLite DB persistence
-RUN mkdir -p /data
-
-# Declare volume for SQLite DB file persistence
-VOLUME /data
-
-# Copy project files into the container
-COPY . .
-
-# Expose FastAPI port
+USER 10001:10001
 EXPOSE 8000
 
-# Run FastAPI app
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]
