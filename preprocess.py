@@ -22,8 +22,12 @@ from langchain_community.vectorstores import FAISS
 # Fix for FAISS SQLite dependency in some environments
 sys.modules["sqlite3"] = sqlite3
 
-MAX_DOCUMENT_CHARS = 8_000_000
-MAX_DOCUMENT_CHUNKS = 25_000
+# No fixed extracted-character ceiling. Resource safety is enforced through
+# bounded upload sizes, DOCX expansion checks and the chunk budget.
+MAX_DOCUMENT_CHARS = None
+MAX_DOCUMENT_CHUNKS = int(os.getenv("MAX_DOCUMENT_CHUNKS", "25000"))
+MAX_DOCX_PART_BYTES = int(os.getenv("MAX_DOCX_PART_MIB", "64")) * 1024 * 1024
+MAX_DOCX_TOTAL_BYTES = int(os.getenv("MAX_DOCX_TOTAL_MIB", "256")) * 1024 * 1024
 
 
 # NEW: uploaded PDFs/DOCX often contain URLs inline in their text (e.g. a
@@ -295,7 +299,7 @@ def _read_docx(file_object):
         with ZipFile(file_object) as package:
             parts = package.infolist()
             names = {part.filename for part in parts}
-            if len(parts) > 2048 or sum(part.file_size for part in parts) > 128 * 1024 * 1024:
+            if len(parts) > 2048 or sum(part.file_size for part in parts) > MAX_DOCX_TOTAL_BYTES:
                 raise DocumentProcessingError("DOCX package exceeds expansion limits.")
             if (
                 len(names) != len(parts)
@@ -304,7 +308,7 @@ def _read_docx(file_object):
                 or any(part.flag_bits & 1 for part in parts)
             ):
                 raise DocumentProcessingError("Unsupported DOCX package.")
-            if any(part.file_size > 32 * 1024 * 1024 for part in parts):
+            if any(part.file_size > MAX_DOCX_PART_BYTES for part in parts):
                 raise DocumentProcessingError("DOCX package part exceeds the expansion limit.")
         file_object.seek(0)
         return DocxDocument(file_object)
@@ -326,7 +330,7 @@ def _read_pdf_pages(file_object):
         for page in reader.pages:
             text = page.extract_text() or ""
             total_chars += len(text)
-            if total_chars > MAX_DOCUMENT_CHARS:
+            if MAX_DOCUMENT_CHARS is not None and total_chars > MAX_DOCUMENT_CHARS:
                 raise DocumentProcessingError("PDF exceeds the extracted text limit.")
             cleaned_text = "\n".join(line.strip() for line in text.splitlines() if line.strip())
             urls = _dedupe_urls(_extract_urls(cleaned_text) + _extract_pdf_annotation_urls(page))
@@ -374,7 +378,7 @@ async def preprocess_text(files: list[UploadFile], size, overlap):
             docx = _read_docx(file_object)
             sections = _build_docx_sections(docx)
 
-            if sum(len(text) for text, _ in sections) > MAX_DOCUMENT_CHARS:
+            if MAX_DOCUMENT_CHARS is not None and sum(len(text) for text, _ in sections) > MAX_DOCUMENT_CHARS:
                 raise DocumentProcessingError("DOCX exceeds the extracted text limit.")
             for section_num, (section_text, section_urls) in enumerate(sections, start=1):
                 base_metadata = {
