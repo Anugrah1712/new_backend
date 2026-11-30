@@ -14,7 +14,9 @@ PyPDF2
 
 # FAISS and embeddings
 faiss-cpu
-sentence-transformers
+torch==2.6.0
+sentence-transformers==5.2.3
+transformers==4.57.6
 numpy
 scikit-learn
 

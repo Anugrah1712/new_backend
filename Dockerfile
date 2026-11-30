@@ -12,11 +12,12 @@ RUN apt-get update \
 WORKDIR /app
 COPY requirements.txt ./
 
-# Install CPU PyTorch before resolving the application dependencies.
-RUN python -m pip install --index-url https://download.pytorch.org/whl/cpu torch \
-    && python -m pip install -r requirements.txt \
+# Fetch the CPU wheel from PyTorch and resolve its dependencies from PyPI.
+RUN python -m pip download --no-deps --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu --dest /tmp/pytorch 'torch==2.10.0+cpu' \
+    && python -m pip install /tmp/pytorch/torch-*.whl -r requirements.txt \
+    && rm /tmp/pytorch/torch-*.whl \
     && python -m pip check \
-    && python -c 'import torch; import faiss; assert torch.version.cuda is None'
+    && python -c 'import torch; import faiss; from transformers.utils import is_torch_available; from sentence_transformers import SentenceTransformer; assert torch.version.cuda is None; assert is_torch_available()'
 
 RUN groupadd --gid 10001 appgroup \
     && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser \
