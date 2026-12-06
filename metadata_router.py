@@ -128,12 +128,18 @@ def validate_metadata_records(records):
         if url in seen:
             raise ValueError(f"Duplicate metadata URL: {url}")
         seen.add(url)
-        result.append({
+        record = {
             "url": url,
             "category": str(item["category"]),
             "product": list(dict.fromkeys(products)),
-            "summary": item["summary"].strip()
-        })
+            "summary": item["summary"].strip(),
+        }
+        for field in ("page_title", "page_description"):
+            if field in item:
+                if not isinstance(item[field], str):
+                    raise ValueError(f"Metadata record {i} must use text for {field}.")
+                record[field] = " ".join(item[field].split())
+        result.append(record)
     return result
 def distinct_products(records):
     return sorted({
@@ -372,6 +378,8 @@ def recommendation_candidates(question, family, records, indexed_urls=None, limi
     available = {normalize_url(u) for u in indexed_urls} if indexed_urls is not None else None
     q = normalize_product(question)
     is_travel = bool(re.search(r"\b(travel|foreign|international|forex|abroad)\b",q))
+    generic_terms = set("about available bank best card cards compare credit details explore options recommend show suitable".split())
+    card_needs = {word for word in q.split() if len(word) > 2 and word not in generic_terms}
     is_free = bool(re.search(r"\b(lifetime free|no annual fee|zero annual fee|free credit card)\b",q))
     is_zero = bool(re.search(r"\b(zero balance|no minimum balance|student)\b",q))
     results=[]
@@ -385,8 +393,15 @@ def recommendation_candidates(question, family, records, indexed_urls=None, limi
         if family=='account' and ('/savings-account/' in url or '/accounts/' in url):score+=3
         if '/blogs/' in url:score-=5
         if is_travel:
-            for token in ('ixigo','forex','travel','international','lounge','cross currency','zero forex'):
-                if token in (url+' '+summary+' '+names):score+=4 if token=='ixigo' else 1
+            for token in ('forex','travel','international','lounge','cross currency','zero forex'):
+                if token in (url+' '+summary+' '+names):score+=1
+        if family == 'card':
+            descriptors = set(normalize_product(url).split()) | set(summary.split())
+            score += 3 * len(card_needs & descriptors)
+            if item.get('category') == 'main' and re.search(r'/credit-cards/.+credit-card$', url):
+                score += 4
+            if '/support/' in url or re.search(r'convert-to-emi|calculator|xpress-loan', url):
+                score -= 8
         if is_free:
             for token in ('lifetime free','no annual fee','zero annual fee','lifetime_free'):
                 if token in (summary+' '+names):score+=5
@@ -581,6 +596,24 @@ def _is_contextual_followup(question, pending_question=None):
         return True
     return bool(re.search(r"\b(it|its|those|these|that|their|same|above)\b", q)
                 or re.match(r"^(and|also|what about|how about|tell me more)\b", q))
+
+def _attribute_followup(question):
+    q = normalize_product(question)
+    if len(q.split()) > 14:
+        return False
+    return bool(re.fullmatch(
+        r"(?:(?:and|also|what about|how about|what (?:is|are) (?:the|its|their)|"
+        r"do (?:i|we) need|can (?:i|we) get) )?"
+        r"(?:the |its |their )?"
+        r"(?:eligibility(?: criteria)?|(?:required )?documents(?: required)?|"
+        r"(?:joining |annual |renewal |processing )?(?:fees?|charges?)|"
+        r"(?:interest )?rates?|tenure|(?:repayment |payment )?options|"
+        r"benefits?|(?:airport )?lounge access|reward points|cashback|"
+        r"(?:credit |transaction )?limits?|minimum (?:income|salary))",
+        q,
+    ))
+
+
 def select_urls_with_llm(question, product, candidates, chat_model,
                          max_urls=3):
     if not candidates:
@@ -677,7 +710,7 @@ def route_question_llm(question, records, conversation_state=None, chat_model=No
     explicit = _explicitly_named_products(question_for_matching, distinct_products(records))
     q_norm = normalize_product(question)
     is_comparison = bool(re.search(r"\b(compare|comparison|versus|vs|difference between)\b", q_norm))
-    specific = [p for p in explicit if p not in {"loan", "account", "deposit", "card"}]
+    specific = [p for p in explicit if p not in {"loan", "account", "deposit", "card", "credit_card"}]
     if len(specific) == 1 and not is_comparison:
         catalog_ids = distinct_products(records)
         matching = [p for p in catalog_ids if canonical_product(p) == specific[0]]
@@ -699,6 +732,15 @@ def route_question_llm(question, records, conversation_state=None, chat_model=No
     # URL summaries are used later during URL ranking, not in this classifier.
     catalog = {str(product).strip(): [] for record in records
                for product in record.get("product", []) if str(product).strip()}
+    previous_products = [p for p in state.get("products", []) if p in catalog]
+    if previous_products and not state.get("pending_question") and _attribute_followup(question):
+        labels = ", ".join(p.replace("_", " ") for p in previous_products)
+        resolved = f"{question}\nProduct already discussed: {labels}"
+        state["last_banking_question"] = resolved
+        return {"status": "ready", "intent": "comparison" if len(previous_products) > 1 else "single",
+                "products": previous_products, "product": previous_products[0],
+                "question": resolved, "state": state}
+
     recent_user_turns = [m.get("content", "") for m in state.get("history", [])
                          if m.get("role") == "user"][-2:]
     context = json.dumps({
@@ -711,7 +753,7 @@ def route_question_llm(question, records, conversation_state=None, chat_model=No
     royale_options = sorted({p for p in catalog if "royale" in normalize_product(p)})
     rules = """You classify user queries for an AU Bank product/service chatbot.
 Return ONLY a JSON object, no prose or code fences:
-{"scope":"in_scope|out_of_scope|uncertain","intent":"single|comparison|recommendation|general|clarify", "products":[], "family":null, "explicit_product":false, "clarification":""}
+{"scope":"in_scope|out_of_scope|uncertain","intent":"single|comparison|recommendation|general|clarify", "products":[], "family":null, "explicit_product":false, "followup":false, "search_query":"", "clarification":""}
 - Decide scope by meaning, not by whether a product identifier is explicitly mentioned.
 - In scope: AU Bank products/services, banking queries that can reasonably be answered
   from the provided AU Bank knowledge base, and contextual follow-ups.
@@ -721,7 +763,18 @@ Return ONLY a JSON object, no prose or code fences:
 - Understand synonyms, plural/singular, misspellings, Hindi, Hinglish, and other Indian languages.
 - Select multiple products ONLY for an explicit comparison in the CURRENT question.
 - For intent=clarify, return products=[] and a brief clarification; NEVER list every candidate ID.
-- Reuse previous products ONLY for genuine follow-ups, never for a standalone new topic.
+- Reuse previous products for genuine follow-ups, including questions about their fees,
+  benefits, eligibility, application or servicing. Do not ask the user to select the
+  same product again. A standalone new topic must not inherit an unrelated product.
+- Distinguish discovery, application, and servicing. A generic credit card request
+  for available cards, options, or a card suited to a need is a card recommendation
+  with family=card. Do not ask which card before showing options.
+- Set followup=true when the current question relies on the active topic, including
+  colloquial or misspelled questions about an attribute with no product repeated.
+  Resolve references using previous_products and recent_user_questions.
+- Set search_query to a short standalone English search query. For a follow-up,
+  include the established product and the attribute being asked about. Preserve
+  requirements, amounts, conditions and comparisons. Do not invent information.
 - A new query about fund transfer must not inherit a previously discussed account.
 - For product recommendations set intent=recommendation and family to card/account/loan/deposit
   when identifiable, even if no specific product was named.
@@ -781,6 +834,8 @@ Return ONLY a JSON object, no prose or code fences:
     if data is None:
         # Avoid an HTTP 500 when classification output is truncated.
         # Do not invent a product selection.
+        if previous_products or explicit:
+            return {"status": "general", "question": question, "state": state}
         state["pending_question"] = question
         return {"status": "clarify", "response":
                 "I can help with AU Bank accounts, cards, deposits, and loans. Which topic is your question about?",
@@ -844,12 +899,20 @@ Return ONLY a JSON object, no prose or code fences:
     # Current-turn product mentions take precedence over stale conversation
     # state and over extra IDs hallucinated by the classifier. Explicit
     # comparisons retain all explicitly mentioned products.
-    explicit_now = _explicitly_named_products(question, list(catalog))
-    if explicit_now and not _is_contextual_followup(question, state.get("pending_question")):
+    explicit_now = _explicitly_named_products(question_for_matching, list(catalog))
+    follows_previous = data.get("followup") is True and bool(previous_products) and not explicit_now
+    search_query = data.get("search_query")
+    search_query = search_query.strip() if isinstance(search_query, str) and len(search_query) <= 500 else ""
+    if follows_previous and not state.get("pending_question"):
+        selected = [p for p in selected if p in previous_products] or previous_products
+        if intent in {"clarify", "general"}:
+            intent = "comparison" if len(selected) > 1 else "single"
+    contextual = follows_previous or _is_contextual_followup(question, state.get("pending_question"))
+    if explicit_now and not contextual:
         selected = [p for p in selected if canonical_product(p) in explicit_now]
         if not selected:
             selected = [p for p in catalog if canonical_product(p) in explicit_now]
-    elif not _is_contextual_followup(question, state.get("pending_question")):
+    elif not contextual:
         # Never reuse an old product on a fresh query with no explicit product.
         old = {canonical_product(p) for p in state.get("products", [])}
         selected = [p for p in selected if canonical_product(p) not in old]
@@ -895,6 +958,9 @@ Return ONLY a JSON object, no prose or code fences:
         return {"status":"clarify", "response":message, "state":state}
     if resolves_pending:
         resolved_question = pending_question + "\nProduct specified by user: " + question
+    elif follows_previous:
+        labels = ", ".join(p.replace("_", " ") for p in selected)
+        resolved_question = f"{question}\nProduct already discussed: {labels}"
     else:
         resolved_question = question
     if intent == "recommendation" and pending_question and selected:
@@ -902,16 +968,20 @@ Return ONLY a JSON object, no prose or code fences:
     if intent == "recommendation":
         family = data.get("family")
         if family in {"card", "account", "loan", "deposit"}:
+            if family == "card" and not selected and "credit_card" in catalog:
+                selected = ["credit_card"]
             state.update(products=selected, product=selected[0] if len(selected)==1 else None,
-                         pending_question=None)
+                         pending_question=None, last_banking_question=resolved_question)
             return {"status":"recommend", "intent":"recommendation", "family":family,
-                    "products":selected, "question":resolved_question, "state":state}
+                    "products":selected, "question":resolved_question,
+                    "search_query":search_query, "state":state}
     if selected:
         state["last_banking_question"] = resolved_question
         state.update(products=selected, product=selected[0] if len(selected)==1 else None,
                      pending_question=None)
         return {"status":"ready", "intent":"comparison" if len(selected)>1 else "single",
-                "products":selected, "product":selected[0], "question":resolved_question, "state":state}
+                "products":selected, "product":selected[0], "question":resolved_question,
+                "search_query":search_query if follows_previous else "", "state":state}
     if intent == "clarify" and scope == "in_scope":
         message = str(data.get("clarification") or "Could you clarify which AU Bank service you mean?").strip()
         state["pending_question"] = question

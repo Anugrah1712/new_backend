@@ -1,11 +1,17 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
+from textwrap import shorten
+from urllib.parse import unquote, urlsplit
 from dotenv import load_dotenv
 
 BASE_DIR = str(Path(__file__).resolve().parent)
 load_dotenv(Path(BASE_DIR) / ".env", override=False)
 
 from safe_session import ChatSessions, ConversationBusy, append_chat_turn, load_session, save_session
-from conversation_layer import finalize_answer, conversational_guardrail, is_casual_social, opening_reply, scope_redirect
+from related_page_metadata import fetch_page_head
+from customer_journeys import customer_brand, customer_journey, CARDS_PATH, PERSONAL_LOAN_PATH
+from conversation_layer import finalize_answer, conversational_guardrail, is_casual_social, opening_reply, scope_redirect, strip_answer_disclaimer
 import builtins as _console
 import logging as _logging
 import contextvars as _contextvars
@@ -21,6 +27,7 @@ from preprocess import DocumentProcessingError, stage_faiss_documents
 from inference import (
     inference_from_faiss,
     ProviderConfigurationError,
+    SearchServiceError,
     clean_customer_text,
     validate_greeting,
     _aura_stage_timings,
@@ -63,15 +70,33 @@ from critical_surface_guard import CriticalSurfaceGuard
 app.add_middleware(CriticalSurfaceGuard)
 
 
+def _chat_service_error(detail, status_code):
+    return JSONResponse({
+        "status": "service_error",
+        "detail": detail,
+        "error": {
+            "title": "Something went wrong",
+            "message": "I couldn’t reach the search service just now. This is usually temporary — please try again, or browse the card pages directly.",
+            "message_status": "Not sent",
+            "retryable": True,
+            "retry_label": "Retry",
+        },
+    }, status_code=status_code, headers={"Cache-Control": "no-store"})
+
+
 @app.exception_handler(BudgetConfigurationError)
 async def handle_budget_configuration_error(_request: Request, exc: BudgetConfigurationError):
     _logging.getLogger(__name__).warning("Model budget configuration rejected a request: %s", exc)
+    if _request.url.path == "/chat":
+        return _chat_service_error("Chat model is temporarily unavailable.", 503)
     return JSONResponse({"detail": "Chat model is temporarily unavailable."}, status_code=503)
 
 
 @app.exception_handler(ProviderConfigurationError)
 async def handle_provider_configuration_error(_request: Request, exc: ProviderConfigurationError):
     _logging.getLogger(__name__).warning("%s", exc)
+    if _request.url.path == "/chat":
+        return _chat_service_error("Chat model is temporarily unavailable.", 503)
     return JSONResponse({"detail": "Chat model is temporarily unavailable."}, status_code=503)
 
 
@@ -858,8 +883,8 @@ def _load_metadata_index(
 
 # Dedicated authoritative sources. The uploaded PDF is bundled alongside the backend.
 AU_LEA_PDF_URL = "https://www.au.bank.in/pdf/contact-us/point-of-contacts-for-law-enforcement-and-intelligence-agencie.pdf"
-AU_LEA_COMPLAINT_URL = "https://www.au.bank.in/support/contact-us/raise-complaint"
 AU_ABOUT_URL = "https://www.au.bank.in/about-us"
+AU_FIXED_DEPOSIT_PATH = "/personal-banking/term-deposits/fixed-deposits"
 
 def _is_lea_query(question):
     q = str(question).lower()
@@ -883,7 +908,7 @@ def _source_grounded_special_answer(question, loaded_session, response_language,
     if _is_lea_query(question):
         evidence = _lea_pdf_text()
         if not evidence.strip():
-            return "The AU Bank law-enforcement contact document could not be read."
+            raise SearchServiceError("The law-enforcement contact document is empty.")
         instructions = ("Answer ONLY from the official AU Bank law-enforcement contact PDF. "
                         "Give only the requested names, email addresses, phone numbers or escalation contacts. "
                         "Do not invent any details or discuss unrelated services. "
@@ -891,7 +916,7 @@ def _source_grounded_special_answer(question, loaded_session, response_language,
         result = run_chat_model(loaded_session.get("selected_chat_model"), evidence[:12500],
                                 question, [], custom_instructions=instructions,
                                 max_output_tokens=1100, temperature=0)
-        return append_web_sources(clean_customer_text(result), [AU_LEA_COMPLAINT_URL], question=question)
+        return append_web_sources(clean_customer_text(result), [AU_LEA_PDF_URL], question=question)
     if _is_branch_count_query(question):
         # About Us was checked in the supplied DOCX. Its dynamic counters
         # appear as literal zero, NOT an actual branch count.
@@ -964,6 +989,8 @@ def conversational_social_reply(question, chat_model, response_language):
         reply = strip_social_links(reply or "")
         if reply:
             return reply
+    except (SearchServiceError, BudgetConfigurationError, BudgetExceeded, ProviderConfigurationError):
+        raise
     except Exception as exc:
         print("[SOCIAL] Generation failed:", repr(exc))
 
@@ -1021,8 +1048,8 @@ _SCRIPT_LANGUAGES = (
     (r"[\u0600-\u06FF]", "ur"),
 )
 _ROMANIZED_HINDI = re.compile(
-    r"\b(?:mujhe|mera|meri|mere|kaise|kya|kitna|kitni|chahiye|batao|"
-    r"bataiye|ke\s+liye|mein|nahi|hai|hain|karna|karo|sabse|zyada|"
+    r"\b(?:mujhe|mera|meri|mere|kaise|kya|kitna|kitni|chahiye|chaiye|chahie|konse|kaunse|honge|batao|"
+    r"bataiye|(?:iske|uske|ke)\s+liye|mein|nahi|hai|hain|karna|karo|sabse|zyada|"
     r"khata|kholna|chahata|chahta)\b", re.I)
 
 def detect_input_language(message):
@@ -1103,7 +1130,7 @@ def answer_language_instruction(language_code, original_question):
         "The original user's message is: " + repr(original_question) + ". "
         "Use the original message, NOT the rewritten English search query, to decide output language. "
         "Give all evidence-supported details directly. When relevant information is partial and related "
-        "source links will be provided, finish with 'Please refer to the related search results below for more information.' "
+        "source links will be provided, finish with 'Please refer to the sources for more information.' "
         "Translate that closing sentence into the required output language. "
         "Do not add generic statements that other information is unavailable, unless an essential "
         "specifically requested fact is truly unsupported. Never invent missing details."
@@ -1142,7 +1169,7 @@ def _intent_profile(question):
         "eligibility": bool(re.search(r"\b(?:eligib\w*|qualif\w*|who can)\b", q)),
         "activation": bool(re.search(r"\b(?:enable|activat\w*|register|registration|set\s*up|first.time)\b", q)),
         "opening": bool(re.search(r"\b(?:open|opening|apply|application|book|start)\b", q)),
-        "servicing": bool(re.search(r"\b(?:manage|update|modify|close|renew|download|certificate|existing|track|status|premature|withdraw)\b", q)),
+        "servicing": bool(re.search(r"\b(?:manage|update|modify|close|renew|download|certificate|existing|track|status|premature|withdraw|block|replace|reset|activate|upgrade|redeem|repay|foreclose)\b", q)),
         "rates": bool(re.search(r"\b(?:rates?|interest|yield)\b", q)),
         "specialized": bool(re.search(r"\b(?:self.employed|freelanc\w*|without\s+(?:a\s+)?salary|nri|nre|green fd|bulk fd)\b", q)),
     }
@@ -1307,21 +1334,10 @@ def _official_contact_answer(question):
         categories = ["Media Queries"]
     else:
         categories = [label for label, _ in _AU_SUPPORT_EMAILS] if re.search(r"\b(email|e-mail|mail)\b", q) else ["Customer Care"]
-    lines = ["You can contact AU Small Finance Bank through:",
+    lines = ["You can contact us through:",
              f"Phone (Customer Care): {_AU_CARE_PHONE}", "Email:"]
     lines.extend(f"- {label}: {address}" for label, address in _AU_SUPPORT_EMAILS if label in categories)
     return "\n".join(lines)
-
-
-def _support_fallback(language='en'):
-    if language == 'hi-Latn':
-        return ("Maaf kijiye, is request ke liye sahi jaankari nahi mil saki. "
-                "Kripya AU Small Finance Bank Customer Care se 1800 1200 1200 par sampark karein.")
-    if language == 'hi':
-        return ("क्षमा करें, इस अनुरोध के लिए सटीक जानकारी नहीं मिल सकी। "
-                "कृपया AU Small Finance Bank Customer Care से 1800 1200 1200 पर संपर्क करें।")
-    return ("Sorry, I couldn't find accurate information for this request. "
-            "Please contact AU Small Finance Bank Customer Care at 1800 1200 1200 for assistance.")
 
 
 _RELATED_STOPWORDS = set("the a an and or for to of in on at is are can i my me how what do does get want need please through with from au bank small finance account accounts card cards apply application new service services help using via mujhe mera meri hai karna ka ki ke ko se apna apni kya".split())
@@ -1440,12 +1456,11 @@ def _related_metadata_urls(question, products, ranked_by_product,
     return result
 
 
-def _contextual_ctas(question, related_urls, max_ctas=2):
+def _contextual_ctas(question, candidate_urls, source_urls=(), max_ctas=2):
     """Action buttons must target the exact official product/service page.
 
     Never turn an informational blog or cross-sold account into an application CTA.
     """
-    from urllib.parse import urlsplit
     intent = _intent_profile(question)
     q = str(question or "").lower()
     is_savings = bool(re.search(r"\bsavings?\s+accounts?\b", q))
@@ -1453,7 +1468,7 @@ def _contextual_ctas(question, related_urls, max_ctas=2):
     is_fd = bool(re.search(r"\b(?:fd|fixed\s+deposits?)\b", q))
     is_netbanking = bool(re.search(r"\b(?:net\s*banking|internet\s+banking)\b", q))
     actions = []
-    for url in related_urls:
+    for url in candidate_urls:
         parts = urlsplit(url)
         if parts.scheme != "https" or parts.hostname not in ("au.bank.in", "www.au.bank.in"):
             continue
@@ -1463,11 +1478,15 @@ def _contextual_ctas(question, related_urls, max_ctas=2):
         entry = None
         if is_savings and intent["opening"] and path == "/personal-banking/savings-account":
             entry = (100, "Explore Savings Accounts", "explore_savings_accounts")
-        elif is_personal_loan and path == "/personal-banking/personal-loan":
+        elif is_personal_loan and path == PERSONAL_LOAN_PATH:
             if intent["documents"]:
                 entry = (100, "View Personal Loan Details", "view_personal_loan")
             elif intent["opening"]:
                 entry = (90, "Explore Personal Loan", "explore_personal_loan")
+        elif is_fd and intent["opening"] and path in (
+            AU_FIXED_DEPOSIT_PATH, AU_FIXED_DEPOSIT_PATH + "/regular-fixed-deposits",
+        ):
+            entry = (110, "Open a Fixed Deposit", "open_fixed_deposit")
         elif is_fd and path.endswith("/fd-calculator"):
             # Rate queries should offer the calculator as a useful next step too.
             entry = (100 if intent["calculator"] else 85,
@@ -1480,6 +1499,10 @@ def _contextual_ctas(question, related_urls, max_ctas=2):
             "/personal-banking/digital-banking/online-banking/au-mobile/steps-to-register-au-mobile",
         ):
             entry = (90, "Set Up NetBanking", "setup_netbanking")
+        elif path.startswith((CARDS_PATH + "/", "/premium-banking/credit-cards/")) and path.endswith("credit-card"):
+            entry = (85, "View Card Details", "view_card_" + path.rsplit("/", 1)[-1])
+        elif path == CARDS_PATH:
+            entry = (75, "Compare Credit Cards", "compare_credit_cards")
         if entry:
             priority, label, action = entry
             actions.append((priority, {"label": label, "action": action, "url": url}))
@@ -1489,19 +1512,48 @@ def _contextual_ctas(question, related_urls, max_ctas=2):
             used.add(item["action"])
             result.append(item)
         if len(result) >= max_ctas: break
+    if not result:
+        url = next((url for url in source_urls if is_approved_source_url(url)), None)
+        if url:
+            result.append({"label": "Read More", "action": "read_more", "url": url})
     return result
 
 
-def _replace_related_results(answer, urls):
-    """Keep one clean sidebar section; never alter the generated answer body."""
-    if not isinstance(answer, str):
-        return answer
-    body = re.split(r"(?im)^\s*Related search results\s*:\s*$", answer, maxsplit=1)[0].rstrip()
-    if not urls or not body or body.lower().startswith((
-        "an error occurred", "this service is temporarily unavailable",
-        "i couldn't find relevant source content")):
-        return body
-    return body + "\n\nRelated search results:\n" + "\n".join(urls)
+@dataclass
+class RetrievedAnswer:
+    text: str
+    related_urls: list[str]
+    question: str
+    action_urls: tuple[str, ...] = ()
+
+
+def _split_answer_sources(answer):
+    parts = re.split(r"(?im)^\s*Related search results\s*:\s*$", answer or "", maxsplit=1)
+    links = parts[1].splitlines() if len(parts) > 1 else []
+    urls = (line.strip() for line in links)
+    return parts[0].rstrip(), list(dict.fromkeys(url for url in urls if is_approved_source_url(url)))
+
+
+def _source_cards(urls):
+    cards = []
+    for url in urls:
+        parts = urlsplit(url)
+        segments = [unquote(part) for part in parts.path.split("/") if part]
+        title = segments[-1].removesuffix(".pdf").replace("-", " ").title() if segments else parts.hostname
+        title = re.sub(r"\b(?:Fd|Nri|Kyc|Upi|Emi|Pdf)\b", lambda word: word[0].upper(), title)
+        breadcrumb = " › ".join([parts.hostname.removeprefix("www."), *segments])
+        cards.append({"url": url, "title": title, "breadcrumb": breadcrumb})
+    return cards
+
+
+_NO_MATCH_PREFIXES = (
+    "no relevant context found in the documents.",
+    "i couldn't find relevant source content",
+    "i couldn't find indexed information for the requested products",
+    "i couldn't verify a suitable product from the indexed information",
+    "sorry, i can only answer based on the provided content.",
+)
+
 
 def metadata_chat(
     prompt,
@@ -1558,6 +1610,16 @@ def metadata_chat(
         "support details. Do not invent related pages or tell the customer "
         "to look at related results unless such results are actually provided. "
     )
+
+    answer_instructions += (
+        "\nSpeak as AU SFB. Use ‘we’, ‘our’, and ‘you’. Refer to our pages and support channels in this voice. "
+        "Distinguish product discovery, new applications, and managing an existing product. "
+        "When the user has not specified whether they already bank with us, cover both documented application paths. "
+        "For credit card discovery, compare verified benefits that match how the customer spends or travels, "
+        "and identify which card is best suited to each stated need. Keep conditions attached to each card."
+    )
+    answer_instructions += ("\nIf the evidence supports no part of the banking request, output exactly "
+                            "NO_MATCHING_RESULTS. If part of the request is supported, answer that part.")
 
     # Payout mode is determined by the current user request, not by the
     # presence of other rate tables in the retrieved article.
@@ -1662,11 +1724,11 @@ def metadata_chat(
                                       os.stat(manifest_for_index(faiss_index_dir)).st_mtime_ns,
                                   )
         indexed = indexed_source_urls(vectorstore.docstore)
-        candidates = recommendation_candidates(prompt, route["family"], records, indexed_urls=indexed)
+        candidates = recommendation_candidates(route.get("search_query") or route["question"], route["family"], records, indexed_urls=indexed)
         print("[RECOMMEND] Candidates:", [(x['url'], x['product']) for x in candidates[:12]])
         answer = inference_recommendation(
             chat_model=loaded_session.get("selected_chat_model"),
-            question=prompt, candidates=candidates,
+            question=route["question"], candidates=candidates,
             embedding_model=embeddings, docstore=vectorstore.docstore,
             index=vectorstore.index,
             index_to_docstore_id=vectorstore.index_to_docstore_id,
@@ -1684,7 +1746,7 @@ def metadata_chat(
     # A product-only switch must keep the user's substantive question for
     # retrieval, while the response remains in the language of the current turn.
     # Keep original wording for response language; use English only for searching.
-    search_question = (resolved_question if response_language == "en" else
+    search_question = route.get("search_query") or (resolved_question if response_language == "en" else
         retrieval_query_in_english(resolved_question, loaded_session.get("selected_chat_model")))
     print("[MULTILINGUAL] Retrieval query:", search_question)
     from metadata_router import deduplicate_product_aliases
@@ -1714,6 +1776,13 @@ def metadata_chat(
                                   os.stat(manifest_for_index(faiss_index_dir)).st_mtime_ns,
                               )
     available_urls = indexed_source_urls(vectorstore.docstore)
+
+    # Prioritise the main credit-card and personal-loan pages for discovery.
+    # Servicing and specialised questions keep their intent-specific evidence.
+    primary_products = {
+        "credit_card": CARDS_PATH,
+        "au_personal_loan": PERSONAL_LOAN_PATH,
+    }
 
     # Specific, verified answer pages for a cross-product service question.
     # The metadata tags these pages under UPI/IMPS/NEFT/NetBanking rather
@@ -1759,6 +1828,11 @@ def metadata_chat(
         # Include up to 3 indexed sources for complementary evidence, without
         # introducing another LLM call or permitting unindexed URLs.
         urls = _select_intent_sources(search_question, product, records, available_urls, candidates, limit=4)
+        primary_path = primary_products.get(product)
+        if primary_path and not _intent_profile(search_question)["servicing"]:
+            primary_url = "https://www.au.bank.in" + primary_path
+            if primary_url in available_urls:
+                urls = [primary_url] + [url for url in urls if url != primary_url][:3]
         print("[INTENT RANKING]", product, urls)
         # Calculator instructions need the calculator page, not unrelated FD variants.
         fd_intent = _fd_question_intent(search_question)
@@ -1813,8 +1887,7 @@ def metadata_chat(
     # instructions as upgrade instructions.
 
     if len(selected_by_product) != len(products):
-        missing = [p for p in products if p not in selected_by_product]
-        return _support_fallback(response_language)
+        return "NO_MATCHING_RESULTS"
 
     if _stage_data is not None:
         _stage_data["source_selection"] = time.perf_counter() - _stage_clock
@@ -1889,12 +1962,12 @@ def metadata_chat(
     related_urls = list(dict.fromkeys(
         u for u in candidate_urls if eligible_related(u)
     ))[:3]
-    answer = _replace_related_results(answer, related_urls)
-    print("[RELATED PAGES]", related_urls)
-
     append_chat_turn(conversation_state, prompt, answer)
-
-    return answer
+    fd_url = "https://www.au.bank.in" + AU_FIXED_DEPOSIT_PATH
+    action_urls = ()
+    if fd_url in available_urls and not _intent_profile(search_question)["specialized"]:
+        action_urls = (fd_url,)
+    return RetrievedAnswer(answer, related_urls, resolved_question, action_urls)
 
 
 # Lightweight, metadata-grounded typeahead (no model call required).
@@ -1919,7 +1992,7 @@ def get_suggestions(q: str):
             for product in record.get("product", []):
                 label = product.replace("_", " ").strip().title()
                 if label:
-                    candidates.append(f"Tell me about AU Bank {label}")
+                    candidates.append(f"Tell me about AU SFB {label}")
                     candidates.append(f"What are the eligibility criteria for {label}?")
         candidates = list(dict.fromkeys(candidates))
         tokens = q.split()
@@ -1928,17 +2001,38 @@ def get_suggestions(q: str):
     except Exception:
         return {"suggestions": []}
 
-def _related_page_descriptions(urls, metadata_path):
+_related_page_workers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="related-page")
+
+
+def _related_page_descriptions(urls, metadata_path=None):
     if not urls:
         return []
 
-    info = os.stat(metadata_path)
-    records = _load_metadata_cached(metadata_path, info.st_mtime_ns, info.st_size)
-    by_url = {record["url"]: record["summary"] for record in records}
-    return [
-        {"url": url, "title": "", "description": by_url.get(normalize_url(url), "")[:350]}
-        for url in urls[:5]
-    ]
+    records_by_url = {}
+    if metadata_path:
+        info = os.stat(metadata_path)
+        records = _load_metadata_cached(metadata_path, info.st_mtime_ns, info.st_size)
+        records_by_url = {record["url"]: record for record in records}
+
+    def page_details(url):
+        record = records_by_url.get(normalize_url(url), {})
+        title = record.get("page_title", "")
+        description = record.get("page_description", "")
+        if not title or not description:
+            live_title, live_description = fetch_page_head(url)
+            title = title or live_title
+            description = description or live_description
+        return title, description or record.get("summary", "")
+
+    urls = urls[:5]
+    pages = []
+    for card, (title, description) in zip(_source_cards(urls), _related_page_workers.map(page_details, urls)):
+        pages.append({
+            "url": card["url"],
+            "title": title or card["title"],
+            "description": shorten(customer_brand(description), width=100, placeholder="…"),
+        })
+    return pages
 
 
 @app.post("/chat")
@@ -1951,6 +2045,17 @@ async def chat_with_bot(payload: ChatRequest, request: Request, response: Respon
             return _chat_with_conversation(payload.query, request, conversation_id, state, timings)
     except ConversationBusy as exc:
         raise HTTPException(status_code=409, detail="Another message is being processed.") from exc
+    except (BudgetConfigurationError, BudgetExceeded, ProviderConfigurationError):
+        raise
+    except SearchServiceError:
+        return _chat_service_error("Search service unavailable.", 503)
+    except HTTPException as exc:
+        if exc.status_code >= 500:
+            return _chat_service_error(exc.detail, exc.status_code)
+        raise
+    except Exception:
+        _logging.getLogger(__name__).exception("Chat processing failed")
+        return _chat_service_error("Chat processing failed.", 500)
     finally:
         _aura_stage_timings.reset(stage_token)
 
@@ -1960,7 +2065,26 @@ def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data
     domain_folder = _au_bank_project_dir()
 
     def _record_chat_response(result):
-        # All successful /chat response branches pass through this helper.
+        answer = re.sub(r"(?:\\?\*){2,}", "", result.get("response", ""))
+        result["response"] = customer_brand(strip_answer_disclaimer(answer))
+        for field in ("sources", "related_pages", "ctas"):
+            for item in result.get(field, []):
+                for key in ("title", "label", "description"):
+                    if item.get(key):
+                        item[key] = customer_brand(item[key])
+        result["suggestions"] = [customer_brand(item) for item in result.get("suggestions", [])]
+        result.setdefault("status", "answer")
+        result.setdefault("sources", [])
+        result.setdefault("ctas", [])
+        result.setdefault("next_steps", result["ctas"])
+        result.setdefault("related_pages", [])
+        if result["status"] == "no_matching_results":
+            result["help_actions"] = [{"label": "Talk to an expert", "url": "https://www.au.bank.in/support/contact-us"}]
+        elif result["sources"]:
+            result["help_actions"] = [
+                {"label": f"Call {_AU_CARE_PHONE}", "url": "tel:180012001200"},
+                {"label": "Find a branch", "url": "https://www.au.bank.in/branch-locator"},
+            ]
         save_chat_log(
             question=prompt,
             answer=result.get("response", ""),
@@ -1970,8 +2094,65 @@ def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data
         result["conversation_id"] = conversation_id
         return result
 
+    def _retrieval_response(answer, language, metadata_path=None):
+        question = prompt
+        action_urls = ()
+        if isinstance(answer, RetrievedAnswer):
+            body, source_urls = _split_answer_sources(answer.text)
+            related_urls = answer.related_urls
+            question = answer.question
+            action_urls = answer.action_urls
+        else:
+            body, source_urls = _split_answer_sources(answer)
+            related_urls = source_urls if metadata_path else []
+
+        normalized = body.strip().lower()
+        if normalized == "no_matching_results" or normalized.startswith(_NO_MATCH_PREFIXES):
+            suggestions = get_suggestions(prompt)["suggestions"][:3]
+            message = f"I Couldn’t Find An Exact Match For “{prompt}”."
+            if suggestions:
+                message += " Did You Mean One Of These?"
+            return _record_chat_response({
+                "status": "no_matching_results",
+                "response": message,
+                "language": language,
+                "suggestions": suggestions,
+            })
+        if not normalized:
+            raise SearchServiceError("Search returned an empty answer.")
+        if metadata_path:
+            language_started = time.perf_counter()
+            body = enforce_answer_language(body, language, prompt, loaded_session["selected_chat_model"])
+            _stage_data["language_check"] = time.perf_counter() - language_started
+            _console.print("[TIMINGS] " + " | ".join(
+                f"{key}={seconds:.3f}s" for key, seconds in _stage_data.items()
+                if key != "metadata_pipeline"
+            ) + f" | total={time.perf_counter() - _request_started:.3f}s", flush=True)
+        return _record_chat_response({
+            "response": clean_customer_text(finalize_answer(body, prompt, language)),
+            "language": language,
+            "sources": _source_cards(source_urls),
+            "ctas": _contextual_ctas(question, [*action_urls, *related_urls, *source_urls], source_urls),
+            "related_pages": _related_page_descriptions(related_urls, metadata_path),
+        })
+
     # 🌐 Script-first detection: English acronyms and short inputs stay English.
     detected_lang = detect_input_language(prompt)
+    journey = customer_journey(prompt, state.get("products", []))
+    if journey:
+        body = journey.answer
+        # Keep direct journeys available even if retrieval or the provider is down.
+        if journey.topic:
+            state.update(products=[journey.topic], product=journey.topic,
+                         pending_question=None, last_banking_question=prompt)
+        append_chat_turn(state, prompt, body)
+        return _record_chat_response({
+            "response": body,
+            "language": "en",
+            "sources": _source_cards(journey.sources),
+            "ctas": list(journey.actions),
+        })
+
     reply = opening_reply(prompt, detected_lang)
     if reply is not None:
         return _record_chat_response({"response": reply, "language": detected_lang, "ctas": [], "related_pages": []})
@@ -1982,7 +2163,7 @@ def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data
 
     if not os.path.exists(session_file):
         print("⚠️ [CHAT] ➤ Session file not found.")
-        raise HTTPException(status_code=400, detail="❌ Session not found. Please preprocess data first.")
+        raise HTTPException(status_code=503, detail="Knowledge base unavailable")
 
     try:
         loaded_session = load_session(domain_folder)
@@ -2009,7 +2190,7 @@ def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data
         special = _source_grounded_special_answer(prompt, loaded_session, detected_lang,
                     faiss_index_dir)
         print(f"[PERFORMANCE] Special-source answer: {time.perf_counter()-t0:.2f}s")
-        return _record_chat_response({"response": clean_customer_text(finalize_answer(special, prompt, detected_lang)), "language": detected_lang})
+        return _retrieval_response(special, detected_lang)
 
     # Official support details are deterministic; do not depend on the model
     # extracting email addresses from the scraped Contact Us page.
@@ -2018,15 +2199,14 @@ def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data
             "response": clean_customer_text(finalize_answer(
                 _official_contact_answer(prompt), prompt, detected_lang)),
             "language": detected_lang,
-            "ctas": [],
+            "sources": _source_cards(["https://www.au.bank.in/support/contact-us"]),
+            "ctas": [{"label": "Contact Us", "action": "contact_us", "url": "https://www.au.bank.in/support/contact-us"}],
             # Contact questions take this deterministic fast path rather than
             # metadata_chat(), so they must populate the sidebar explicitly.
             # About Us is the official bank-information page requested by UAT.
-            "related_pages": [{
-                "url": AU_ABOUT_URL,
-                "title": "About AU Small Finance Bank",
-                "description": "Official AU Small Finance Bank information and website navigation."
-            }]
+            "related_pages": _related_page_descriptions(
+                [AU_ABOUT_URL], metadata_path if os.path.isfile(metadata_path) else None
+            ),
         })
 
     # Fast, context-aware conversational safety gate. This runs BEFORE scope routing.
@@ -2045,7 +2225,7 @@ def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data
     # Social conversation is handled by the selected LLM, before RAG.
     # This intentionally does not depend on a hardcoded greeting list.
     # Only short messages need this extra classification call.
-    if len(prompt.split()) <= 18 and not re.search(
+    if not state.get("products") and not state.get("pending_question") and len(prompt.split()) <= 18 and not re.search(
             r"\b(bank|fd|fixed deposit|loan|account|branch|deposit|transfer|rate|interest|card|lea|police|ncrp|complaint|balance|kyc|atm|m[ -]?pin|pin|password|otp|reset|forgot|forgotten|upi|imps|neft|rtgs|netbanking)\b",
             prompt, re.I):
         greeting = validate_greeting(prompt) if not is_casual_social(prompt) else None
@@ -2060,52 +2240,19 @@ def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data
             })
 
     if os.path.isfile(metadata_path):
-        try:
-            _metadata_started = time.perf_counter()
-            response = metadata_chat(
-                prompt=prompt,
-                conversation_state=state,
-                loaded_session=loaded_session,
-                faiss_index_dir=faiss_index_dir,
-                metadata_path=metadata_path,
-                response_language=detected_lang,
-                original_question=prompt
-            )
+        _metadata_started = time.perf_counter()
+        response = metadata_chat(
+            prompt=prompt,
+            conversation_state=state,
+            loaded_session=loaded_session,
+            faiss_index_dir=faiss_index_dir,
+            metadata_path=metadata_path,
+            response_language=detected_lang,
+            original_question=prompt
+        )
 
-            _stage_data["metadata_pipeline"] = time.perf_counter() - _metadata_started
-            _language_started = time.perf_counter()
-            response = enforce_answer_language(
-                response, detected_lang, prompt, loaded_session.get("selected_chat_model"))
-
-            _stage_data["language_check"] = time.perf_counter() - _language_started
-            # CTAs are separate from the response text, and are grounded in
-            # the same verified Related Pages URLs the UI already displays.
-            related_section = re.split(r"(?im)^\s*Related search results\s*:\s*$", response, maxsplit=1)
-            related_urls = (re.findall(r"https?://[^\s<>]+", related_section[1])
-                            if len(related_section) > 1 else [])
-            related_urls = list(dict.fromkeys(url for url in related_urls if is_approved_source_url(url)))
-            ctas = _contextual_ctas(prompt, related_urls)
-            _final_response = clean_customer_text(finalize_answer(related_section[0].rstrip(), prompt, detected_lang))
-            _console.print("[TIMINGS] " + " | ".join(
-                f"{key}={seconds:.3f}s" for key, seconds in _stage_data.items()
-                if key != "metadata_pipeline"
-            ) + f" | total={time.perf_counter() - _request_started:.3f}s", flush=True)
-            return _record_chat_response({
-                "response": _final_response,
-                "language": detected_lang,
-                "ctas": ctas,
-                "related_pages": _related_page_descriptions(related_urls, metadata_path)
-            })
-        
-
-        except (BudgetConfigurationError, BudgetExceeded, ProviderConfigurationError):
-            raise
-        except Exception as e:
-            _logging.getLogger(__name__).warning("Metadata chat failed (%s)", type(e).__name__)
-            raise HTTPException(
-                status_code=500,
-                detail="Metadata chat processing failed."
-            )
+        _stage_data["metadata_pipeline"] = time.perf_counter() - _metadata_started
+        return _retrieval_response(response, detected_lang, metadata_path)
 
     messages = state.get("history", [])
     embedding_model = get_embeddings()
@@ -2114,33 +2261,23 @@ def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data
     top_k = bounded_inference_settings(loaded_session)["top_k"]
     temperature = bounded_inference_settings(loaded_session)["temperature"]
 
-    try:
-        print("🧠 [INFERENCE] ➤ Calling inference engine...")
-        response = inference_from_faiss(
-            selected_chat_model,
-            prompt,
-            embedding_model,
-            messages,
-            index_dir=faiss_index_dir,
-            manifest=active_manifest,
-            custom_instructions=custom_prompt,
-            max_output_tokens=bounded_inference_settings(loaded_session)["max_output_tokens"],
-            top_k=top_k,
-            temperature=temperature
-        )
-        print("✅ [INFERENCE] ➤ Response generated.")
-        append_chat_turn(state, prompt, response)
+    print("🧠 [INFERENCE] ➤ Calling inference engine...")
+    response = inference_from_faiss(
+        selected_chat_model,
+        prompt,
+        embedding_model,
+        messages,
+        index_dir=faiss_index_dir,
+        manifest=active_manifest,
+        custom_instructions=custom_prompt,
+        max_output_tokens=bounded_inference_settings(loaded_session)["max_output_tokens"],
+        top_k=top_k,
+        temperature=temperature
+    )
+    print("✅ [INFERENCE] ➤ Response generated.")
+    append_chat_turn(state, prompt, response)
 
-        return _record_chat_response({
-            "response": clean_customer_text(finalize_answer(response, prompt, detected_lang)),
-            "language": detected_lang
-        })
-
-    except (BudgetConfigurationError, BudgetExceeded, ProviderConfigurationError):
-        raise
-    except Exception as e:
-        _logging.getLogger(__name__).warning("Chat inference failed (%s)", type(e).__name__)
-        raise HTTPException(status_code=500, detail="Chat processing failed.") from e
+    return _retrieval_response(response, detected_lang)
 
 # Shared theme is stored per project, not in a browser.
 THEME_FIELDS = (

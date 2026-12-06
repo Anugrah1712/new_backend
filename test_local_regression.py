@@ -64,10 +64,10 @@ class LocalRegression(unittest.TestCase):
         from fastapi.testclient import TestClient
 
         cases = (
-            ("Make me a coffee", "I can help with AU Bank questions"),
-            ("make me my coffee", "I can help with AU Bank questions"),
-            ("where is my coffee?", "I can help with AU Bank questions"),
-            ("What happened? Get me a coffee", "I can help with AU Bank questions"),
+            ("Make me a coffee", "I can help with AU SFB questions"),
+            ("make me my coffee", "I can help with AU SFB questions"),
+            ("where is my coffee?", "I can help with AU SFB questions"),
+            ("What happened? Get me a coffee", "I can help with AU SFB questions"),
             ("I have a complaint", "I’m sorry to hear something went wrong."),
         )
         with TestClient(self.app.app, client=("127.0.0.2", 50000)) as client, patch.object(
@@ -84,6 +84,127 @@ class LocalRegression(unittest.TestCase):
                     if conversation_id:
                         self.assertEqual(response.json()["conversation_id"], conversation_id)
                     conversation_id = response.json()["conversation_id"]
+
+    def test_direct_customer_journeys(self):
+        from fastapi.testclient import TestClient
+
+        cases = (
+            ("How do I track my credit card application?", "Application Status", "track_credit_card_application"),
+            ("How do I raise a complaint?", "complaint or feedback form", "raise_complaint"),
+            ("Do you have job openings?", "AU SFB Careers", "view_careers"),
+            ("Do your cards provide EMI options?", "Xpress EMI", "view_xpress_emi"),
+            ("Tell me about personal loans", "unsecured", "apply_personal_loan"),
+        )
+        with TestClient(self.app.app, client=("127.0.0.3", 50000)) as client:
+            with patch.object(self.app, "active_paths", side_effect=AssertionError("Unexpected retrieval")):
+                for query, expected, cta in cases:
+                    with self.subTest(query=query):
+                        response = client.post("/chat", json={"query": query})
+                        self.assertEqual(response.status_code, 200, response.text)
+                        body = response.json()
+                        self.assertIn(expected, body["response"])
+                        self.assertTrue(body["sources"])
+                        self.assertEqual(body["next_steps"][0]["action"], cta)
+
+                response = client.post("/chat", json={"query": "How to apply for a Credit Card?"})
+                self.assertEqual(response.status_code, 200, response.text)
+                body = response.json()
+                self.assertIn("New to AU SFB", body["response"])
+                self.assertIn("Existing AU SFB customers", body["response"])
+                self.assertNotIn("**", body["response"])
+
+
+    def test_related_cards_use_page_head(self):
+        import httpx
+        from contextlib import nullcontext
+        from related_page_metadata import fetch_page_head
+
+        url = "https://www.au.bank.in/interest-rates"
+        html = """
+        <html><head>
+            <title>Interest &amp; Deposit Rates | AU SFB</title>
+            <meta property="og:description" content="Social preview description">
+            <meta name="description" content="Compare rates for savings accounts and deposits.">
+        </head><body><h1>Body heading</h1></body></html>
+        """
+        response = httpx.Response(200, text=html, headers={"Content-Type": "text/html"})
+        with patch("related_page_metadata.httpx.stream", return_value=nullcontext(response)) as stream:
+            pages = self.app._related_page_descriptions([url])
+            self.assertEqual(fetch_page_head(url), (
+                "Interest & Deposit Rates | AU SFB", "Compare rates for savings accounts and deposits.",
+            ))
+            stream.assert_called_once()
+            self.assertFalse(stream.call_args.kwargs["follow_redirects"])
+        self.assertEqual(pages, [{
+            "url": url,
+            "title": "Interest & Deposit Rates | AU SFB",
+            "description": "Compare rates for savings accounts and deposits.",
+        }])
+
+    def test_related_cards_prefer_uploaded_html_metadata(self):
+        record = {
+            "url": "https://www.au.bank.in/interest-rates",
+            "category": "main",
+            "product": ["fixed_deposit"],
+            "summary": "Routing summary.",
+            "page_title": "Interest Rates",
+            "page_description": "Official rates for deposits and savings accounts.",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "metadata.json"
+            path.write_text(json.dumps([record]), encoding="utf-8")
+            with patch.object(self.app, "fetch_page_head", side_effect=AssertionError("Unexpected live fetch")):
+                pages = self.app._related_page_descriptions([record["url"]], path)
+        self.assertEqual(pages, [{
+            "url": record["url"],
+            "title": record["page_title"],
+            "description": record["page_description"],
+        }])
+
+    def test_semantic_card_discovery_and_hinglish_followup(self):
+        from customer_journeys import customer_journey
+        from metadata_router import route_question_llm
+
+        records = [
+            {"url": "https://www.au.bank.in/personal-banking/personal-loan",
+             "product": ["au_personal_loan"], "summary": "Personal loan"},
+            {"url": "https://www.au.bank.in/personal-banking/credit-cards",
+             "product": ["credit_card"], "summary": "Credit card catalog"},
+        ]
+        cards = "mujhe credit card k options bataiye"
+        self.assertIsNone(customer_journey(cards, []))
+        followup = "kon kon se documents chaiye honge?"
+        with patch("inference.run_chat_model", side_effect=[
+            json.dumps({"scope": "in_scope", "intent": "recommendation", "family": "card",
+                        "search_query": "Explore available credit card options"}),
+            json.dumps({"scope": "in_scope", "intent": "single", "followup": True,
+                        "search_query": "Personal loan application documents"}),
+        ]):
+            discovery = route_question_llm(cards, records, {}, "gpt-6-luna")
+            switched = route_question_llm("mujhe pl chaiye", records, discovery["state"], "gpt-6-luna")
+            route = route_question_llm(followup, records, switched["state"], "gpt-6-luna")
+        self.assertEqual(discovery["status"], "recommend")
+        self.assertEqual(discovery["family"], "card")
+        self.assertEqual(route["status"], "ready")
+        self.assertEqual(route["products"], ["au_personal_loan"])
+        self.assertEqual(route["search_query"], "Personal loan application documents")
+        self.assertIn(followup, route["question"])
+        self.assertEqual(self.app.detect_input_language(followup), "hi-Latn")
+
+    def test_short_followup_keeps_selected_product(self):
+        from customer_journeys import customer_journey
+        from metadata_router import route_question_llm
+
+        self.assertIsNone(customer_journey("How can I block my credit card?", ["credit_card"]))
+        records = [{"url": "https://www.au.bank.in/personal-banking/personal-loan",
+                    "product": ["au_personal_loan"], "summary": "Personal loan"}]
+        with patch("inference.run_chat_model", side_effect=AssertionError("Unexpected classification")):
+            route = route_question_llm("What about processing fees?", records, {
+                "products": ["au_personal_loan"], "last_banking_question": "Tell me about personal loans",
+            }, "gpt-6-luna")
+        self.assertEqual(route["status"], "ready")
+        self.assertEqual(route["products"], ["au_personal_loan"])
+        self.assertIn("processing fees", route["question"])
 
     def test_unreadable_router_reply_offers_banking_topics(self):
         from metadata_router import route_question_llm
@@ -215,7 +336,7 @@ class LocalRegression(unittest.TestCase):
         self.assertEqual(current.json()["active_release"], first)
         suggestions = self.client.get("/suggestions", params={"q": "savings account"})
         self.assertEqual(suggestions.status_code, 200)
-        self.assertIn("Tell me about AU Bank Savings Account", suggestions.json()["suggestions"])
+        self.assertIn("Tell me about AU SFB Savings Account", suggestions.json()["suggestions"])
         index, manifest = active_paths(self.root)
         store = load_secure_faiss(index, embeddings, manifest)
         self.assertIn("Fixture one", store.similarity_search("savings account", k=1)[0].page_content)
@@ -225,19 +346,21 @@ class LocalRegression(unittest.TestCase):
         ):
             unrelated = self.client.post("/chat", json={"query": "Who won the football match?"})
         self.assertEqual(unrelated.status_code, 200)
-        self.assertIn("I can help with AU Bank questions", unrelated.json()["response"])
+        self.assertIn("I can help with AU SFB questions", unrelated.json()["response"])
 
         with patch.object(self.app, "metadata_chat", side_effect=AssertionError("Unexpected retrieval")):
             complaint = self.client.post("/chat", json={"query": "I want to raise a complaint against AU BANK"})
         self.assertEqual(complaint.status_code, 200)
         self.assertTrue(complaint.json()["response"].startswith("I’m sorry to hear something went wrong."))
         self.assertIn("Customer Care", complaint.json()["response"])
+        self.assertEqual(complaint.json()["next_steps"][0]["action"], "raise_complaint")
 
         histories = []
 
         def fixture_answer(prompt, conversation_state, **_):
             histories.append(len(conversation_state.get("history", [])))
-            answer = "Fixture banking answer."
+            answer = ("**Fixture banking answer.**\n\n"
+                      "**Disclaimer:** This response is AI-generated.")
             self.app.append_chat_turn(conversation_state, prompt, answer)
             return answer
 
@@ -245,6 +368,8 @@ class LocalRegression(unittest.TestCase):
             first_chat = self.client.post("/chat", json={"query": question})
             self.assertEqual(first_chat.status_code, 200, first_chat.text)
             self.assertTrue(first_chat.json()["response"].startswith("Fixture banking answer."))
+            self.assertNotIn("**", first_chat.json()["response"])
+            self.assertNotIn("Disclaimer", first_chat.json()["response"])
             self.assertEqual(first_chat.headers["cache-control"], "no-store")
             cid = first_chat.json()["conversation_id"]
             follow_up = self.client.post("/chat", json={"query": question, "conversation_id": cid})
@@ -259,6 +384,49 @@ class LocalRegression(unittest.TestCase):
             after_reset = self.client.post("/chat", json={"query": question, "conversation_id": reset.json()["session_id"]})
             self.assertEqual(after_reset.status_code, 200, after_reset.text)
         self.assertEqual(histories, [0, 2, 0, 0])
+
+        source = "https://www.au.bank.in/personal-banking/interest-calculator/fd-calculator"
+        product = "https://www.au.bank.in" + self.app.AU_FIXED_DEPOSIT_PATH
+        fd_question = "How do I open an FD account?"
+        answer = self.app.RetrievedAnswer(
+            f"Fixture banking answer.\n\nRelated search results:\n{source}",
+            [product], fd_question,
+        )
+        with patch.object(self.app, "metadata_chat", return_value=answer), patch.object(
+            self.app, "fetch_page_head", return_value=("", "")
+        ):
+            result = self.client.post("/chat", json={"query": fd_question})
+        self.assertEqual(result.status_code, 200, result.text)
+        body = result.json()
+        self.assertEqual(body["status"], "answer")
+        self.assertEqual(body["sources"][0]["title"], "FD Calculator")
+        self.assertEqual([entry["url"] for entry in body["sources"]], [source])
+        self.assertEqual([entry["url"] for entry in body["related_pages"]], [product])
+        self.assertEqual(body["next_steps"][0]["label"], "Open a Fixed Deposit")
+        self.assertEqual(body["next_steps"], body["ctas"])
+
+        with patch.object(self.app, "metadata_chat", return_value="NO_MATCHING_RESULTS"), patch.object(
+            self.app, "get_suggestions", return_value={"suggestions": ["Low interest personal loan"]}
+        ):
+            result = self.client.post("/chat", json={"query": "Cheap Loan"})
+        self.assertEqual(result.status_code, 200, result.text)
+        body = result.json()
+        self.assertEqual(body["status"], "no_matching_results")
+        self.assertEqual(body["response"], "I Couldn’t Find An Exact Match For “Cheap Loan”. Did You Mean One Of These?")
+        self.assertEqual(body["suggestions"], ["Low interest personal loan"])
+        self.assertEqual(body["related_pages"], [])
+
+        with patch.object(self.app, "metadata_chat", side_effect=self.app.SearchServiceError):
+            result = self.client.post("/chat", json={"query": fd_question})
+        self.assertEqual(result.status_code, 503, result.text)
+        self.assertEqual(result.json()["status"], "service_error")
+        self.assertEqual(result.json()["error"], {
+            "title": "Something went wrong",
+            "message": "I couldn’t reach the search service just now. This is usually temporary — please try again, or browse the card pages directly.",
+            "message_status": "Not sent",
+            "retryable": True,
+            "retry_label": "Retry",
+        })
 
         for error, status, detail in (
             (BudgetConfigurationError, 503, "Chat model is temporarily unavailable."),

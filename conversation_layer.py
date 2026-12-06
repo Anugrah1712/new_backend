@@ -1,7 +1,11 @@
 """Presentation-only conversation policy. Never supplies financial facts."""
 import re
 
-DISCLAIMER = "Disclaimer: This response is AI-generated. Please verify banking information through official AU Bank channels."
+_DISCLAIMER_LINE = re.compile(r"(?im)(?:^[ \t]*|(?<=[.!?])[ \t]+)(?:[-•][ \t]+)?disclaimer[ \t]*:[^\r\n]*")
+
+
+def strip_answer_disclaimer(text):
+    return _DISCLAIMER_LINE.sub("", text).strip()
 
 def _norm(value):
     return re.sub(r"\s+", " ", str(value or '').strip().lower())
@@ -23,8 +27,8 @@ def contextual_opening(question, language='en'):
         return "I understand how frustrating that must be. I'll do my best to help."
     return ''
 
-def finalize_answer(answer, question, language='en', substantive=True):
-    """Preserve Related Pages section and enforce a single disclaimer on banking answers."""
+def finalize_answer(answer, question, language='en'):
+    """Preserve the Related Pages section and add a contextual opener when needed."""
     if not isinstance(answer, str):
         return answer
     pieces = re.split(r'(?im)^\s*Related search results\s*:\s*$', answer, maxsplit=1)
@@ -35,8 +39,6 @@ def finalize_answer(answer, question, language='en', substantive=True):
     opener = contextual_opening(question, language)
     if opener and not re.search(r'(?i)\b(happy birthday|congratulations|sorry you|sorry to hear|understand how frustrating)\b', body[:220]):
         body = opener + '\n\n' + body
-    if substantive and 'disclaimer:' not in body.lower():
-        body += '\n\n' + DISCLAIMER
     return body + ('\n\nRelated search results:\n' + pieces[1].strip() if len(pieces) > 1 else '')
 
 
