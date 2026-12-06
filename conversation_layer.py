@@ -10,6 +10,39 @@ def strip_answer_disclaimer(text):
 def _norm(value):
     return re.sub(r"\s+", " ", str(value or '').strip().lower())
 
+
+_IDENTITY_QUESTION = re.compile(
+    r"(?:name|who are you|what are you|what(?:'s| is) your name|your name|"
+    r"what (?:should|can) i call you|(?:please )?introduce yourself|"
+    r"(?:are you|is this) (?:auro|chat\s*gpt|an ai(?: assistant)?))"
+)
+_PROVIDER_IDENTITY = re.compile(
+    r"\b(?:chat[\s-]*gpt|openai(?:['’]s)?\s+(?:assistant|chatbot|model))\b",
+    re.I,
+)
+
+
+def identity_answer(language):
+    if language == "hi":
+        return "मैं Auro हूँ, AU SFB का वर्चुअल असिस्टेंट।"
+    if language == "hi-Latn":
+        return "Main Auro hoon, AU SFB ka virtual assistant."
+    return "I’m Auro, AU SFB’s virtual assistant."
+
+
+def identity_reply(question, language):
+    q = _norm(question).replace("’", "'").rstrip(" ?!.")
+    if _IDENTITY_QUESTION.fullmatch(q):
+        return identity_answer(language)
+    return None
+
+
+def enforce_assistant_identity(answer, language):
+    if _PROVIDER_IDENTITY.search(answer):
+        return identity_answer(language)
+    return answer
+
+
 def contextual_opening(question, language='en'):
     """Acknowledge a clearly stated circumstance; no financial claims."""
     q = _norm(question)

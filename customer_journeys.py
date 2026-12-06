@@ -12,6 +12,9 @@ CARD_APPLICATION_GUIDE = SITE + "/apply-now/personal/cards"
 CARD_APPLICATION = "https://cconboarding.au.bank.in/auccself/"
 CARD_APPLICATION_STATUS = "https://cconboarding.au.bank.in/application_status/"
 LOAN_APPLICATION = "https://pl.au.bank.in/s/"
+REGULAR_FD = SITE + "/personal-banking/term-deposits/fixed-deposits/regular-fixed-deposits"
+ODFD_TERMS = SITE + "/pa/pdf/terms-and-conditions/terms-conditions-odfd.pdf"
+ONDC_GUIDE = SITE + "/blogs/what-is-ondc-open-network-for-digital-commerce"
 
 _BRAND = re.compile(r"\bAU\s+(?:Small\s+Finance\s+Bank(?:\s+Limited)?|Bank)\b", re.I)
 _SERVICE = re.compile(
@@ -22,6 +25,7 @@ _SERVICE = re.compile(
 _APPLICATION = re.compile(r"\b(?:apply\w*|application\s+process|how\s+(?:can|do)\s+i\s+get|sign\s+up)\b", re.I)
 _CARD = re.compile(r"\b(?:credit\s*cards?|cc)\b", re.I)
 _LOAN = re.compile(r"\b(?:personal\s+loans?|pl)\b", re.I)
+_OVERVIEW = r"(?:(?:please\s+)?(?:tell me about|what is|what's|explain)\s+)?(?:au(?:\s+sfb)?[’']?s?\s+)?"
 
 
 def customer_brand(text):
@@ -41,7 +45,25 @@ class Journey:
 
 
 def customer_journey(question, products):
-    q = question.lower().strip()
+    q = " ".join(question.lower().split())
+    overview = q.rstrip(" ?!.")
+    if re.fullmatch(_OVERVIEW + r"(?:odfd|(?:od|overdraft) against (?:an? )?(?:fd|fixed deposits?))", overview):
+        return Journey(
+            "ODFD stands for Overdraft Against Fixed Deposit. It lets you borrow against an eligible "
+            "AU SFB fixed deposit without closing it. Your deposit serves as security, and we charge "
+            "interest on the portion of the overdraft you use.",
+            (REGULAR_FD, ODFD_TERMS),
+            (action("View ODFD Terms", "view_odfd_terms", ODFD_TERMS),),
+        )
+
+    if re.fullmatch(_OVERVIEW + r"(?:ondc|(?:the )?open network for digital commerce)(?: mean)?", overview):
+        return Journey(
+            "ONDC stands for Open Network for Digital Commerce. It connects buyers and sellers across "
+            "participating apps, so shoppers can buy from sellers even when they use different apps.",
+            (ONDC_GUIDE,),
+            (action("Read About ONDC", "view_ondc_guide", ONDC_GUIDE),),
+        )
+
     if re.search(r"\b(?:careers?|job\s+(?:openings?|vacanc\w*|opportunities|application)|"
                  r"jobs\b(?!\s+(?:report|data|market))|hiring|internships?|work\s+(?:for|at|with)\s+"
                  r"(?:you|au\b)|apply\s+for\s+(?:a\s+)?job)\b", q):

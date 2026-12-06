@@ -94,6 +94,8 @@ class LocalRegression(unittest.TestCase):
             ("Do you have job openings?", "AU SFB Careers", "view_careers"),
             ("Do your cards provide EMI options?", "Xpress EMI", "view_xpress_emi"),
             ("Tell me about personal loans", "unsecured", "apply_personal_loan"),
+            ("Tell me about AU SFB Odfd", "Overdraft Against Fixed Deposit", "view_odfd_terms"),
+            ("What is ONDC?", "Open Network for Digital Commerce", "view_ondc_guide"),
         )
         with TestClient(self.app.app, client=("127.0.0.3", 50000)) as client:
             with patch.object(self.app, "active_paths", side_effect=AssertionError("Unexpected retrieval")):
@@ -112,6 +114,31 @@ class LocalRegression(unittest.TestCase):
                 self.assertIn("New to AU SFB", body["response"])
                 self.assertIn("Existing AU SFB customers", body["response"])
                 self.assertNotIn("**", body["response"])
+
+    def test_auro_identity(self):
+        from fastapi.testclient import TestClient
+
+        client = TestClient(self.app.app, client=("127.0.0.4", 50000))
+        self.addCleanup(client.close)
+        with (
+            patch.object(self.app.os.path, "exists", return_value=True),
+            patch.object(self.app, "load_session", return_value={"selected_chat_model": "openai/chatgpt"}),
+            patch.object(self.app, "active_paths", return_value=(str(self.root), None)),
+            patch.object(self.app, "conversational_social_reply", return_value="I’m ChatGPT, an AI assistant."),
+        ):
+            response = client.post("/chat", json={"query": "How are you?"})
+            self.assertEqual(response.status_code, 200, response.text)
+            body = response.json()
+            self.assertEqual(body["response"], "I’m Auro, AU SFB’s virtual assistant.")
+
+        with patch.object(self.app, "load_session", side_effect=AssertionError("Unexpected session load")):
+            for question in ("Who are you?", "Name?"):
+                response = client.post("/chat", json={
+                    "query": question, "conversation_id": body["conversation_id"],
+                })
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["response"], "I’m Auro, AU SFB’s virtual assistant.")
+                self.assertEqual(response.json()["related_pages"], [])
 
 
     def test_related_cards_use_page_head(self):

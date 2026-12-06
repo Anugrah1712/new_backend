@@ -11,7 +11,10 @@ load_dotenv(Path(BASE_DIR) / ".env", override=False)
 from safe_session import ChatSessions, ConversationBusy, append_chat_turn, load_session, save_session
 from related_page_metadata import fetch_page_head
 from customer_journeys import customer_brand, customer_journey, CARDS_PATH, PERSONAL_LOAN_PATH
-from conversation_layer import finalize_answer, conversational_guardrail, is_casual_social, opening_reply, scope_redirect, strip_answer_disclaimer
+from conversation_layer import (
+    conversational_guardrail, enforce_assistant_identity, finalize_answer, identity_reply,
+    is_casual_social, opening_reply, scope_redirect, strip_answer_disclaimer,
+)
 import builtins as _console
 import logging as _logging
 import contextvars as _contextvars
@@ -963,7 +966,7 @@ def conversational_social_reply(question, chat_model, response_language):
         return None
     language_rule = answer_language_instruction(response_language, question)
     reply_rules = (
-        "You are AUra+, AU Bank's friendly, professional banking assistant. "
+        "You are Auro, AU SFB's friendly, professional banking assistant. "
         "Respond naturally, with a little personality, to the user's SOCIAL message, in 1-3 short sentences. "
         "React to what the user actually said; a casual how-are-you deserves a friendly answer "
         "and a conversational follow-up, not a generic product menu. "
@@ -2066,7 +2069,9 @@ def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data
 
     def _record_chat_response(result):
         answer = re.sub(r"(?:\\?\*){2,}", "", result.get("response", ""))
-        result["response"] = customer_brand(strip_answer_disclaimer(answer))
+        result["response"] = customer_brand(enforce_assistant_identity(
+            strip_answer_disclaimer(answer), result.get("language", "en"),
+        ))
         for field in ("sources", "related_pages", "ctas"):
             for item in result.get(field, []):
                 for key in ("title", "label", "description"):
@@ -2138,6 +2143,10 @@ def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data
 
     # 🌐 Script-first detection: English acronyms and short inputs stay English.
     detected_lang = detect_input_language(prompt)
+    reply = identity_reply(prompt, detected_lang)
+    if reply is not None:
+        return _record_chat_response({"response": reply, "language": detected_lang})
+
     journey = customer_journey(prompt, state.get("products", []))
     if journey:
         body = journey.answer
