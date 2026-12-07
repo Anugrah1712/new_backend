@@ -12,9 +12,10 @@ CARD_APPLICATION_GUIDE = SITE + "/apply-now/personal/cards"
 CARD_APPLICATION = "https://cconboarding.au.bank.in/auccself/"
 CARD_APPLICATION_STATUS = "https://cconboarding.au.bank.in/application_status/"
 LOAN_APPLICATION = "https://pl.au.bank.in/s/"
-REGULAR_FD = SITE + "/personal-banking/term-deposits/fixed-deposits/regular-fixed-deposits"
-ODFD_TERMS = SITE + "/pa/pdf/terms-and-conditions/terms-conditions-odfd.pdf"
-ONDC_GUIDE = SITE + "/blogs/what-is-ondc-open-network-for-digital-commerce"
+BUSINESS_LOANS = SITE + "/personal-banking/loans/micro-business-loan"
+WORKING_CAPITAL_LOANS = SITE + "/business-banking/working-capital-loans"
+VISA_DEBIT_CARD = SITE + "/personal-banking/debit-cards/visa-platinum-debit-card"
+VISA_CREDIT_CARD = SITE + "/blogs/how-to-add-au-visa-credit-card-to-google-pay-or-samsung-pay"
 
 _BRAND = re.compile(r"\bAU\s+(?:Small\s+Finance\s+Bank(?:\s+Limited)?|Bank)\b", re.I)
 _SERVICE = re.compile(
@@ -25,7 +26,8 @@ _SERVICE = re.compile(
 _APPLICATION = re.compile(r"\b(?:apply\w*|application\s+process|how\s+(?:can|do)\s+i\s+get|sign\s+up)\b", re.I)
 _CARD = re.compile(r"\b(?:credit\s*cards?|cc)\b", re.I)
 _LOAN = re.compile(r"\b(?:personal\s+loans?|pl)\b", re.I)
-_OVERVIEW = r"(?:(?:please\s+)?(?:tell me about|what is|what's|explain)\s+)?(?:au(?:\s+sfb)?[’']?s?\s+)?"
+_OVERVIEW = r"(?:(?:please\s+)?(?:tell me about|let me know about|what is|what are|what's|explain)\s+)?(?:au(?:\s+sfb)?[’']?s?\s+)?"
+_PERSONAL_LOAN_REQUEST = re.compile(r"i (?:need|want|would like) (?:an? )?(?:pl|personal loan)(?: please)?")
 
 
 def customer_brand(text):
@@ -47,23 +49,6 @@ class Journey:
 def customer_journey(question, products):
     q = " ".join(question.lower().split())
     overview = q.rstrip(" ?!.")
-    if re.fullmatch(_OVERVIEW + r"(?:odfd|(?:od|overdraft) against (?:an? )?(?:fd|fixed deposits?))", overview):
-        return Journey(
-            "ODFD stands for Overdraft Against Fixed Deposit. It lets you borrow against an eligible "
-            "AU SFB fixed deposit without closing it. Your deposit serves as security, and we charge "
-            "interest on the portion of the overdraft you use.",
-            (REGULAR_FD, ODFD_TERMS),
-            (action("View ODFD Terms", "view_odfd_terms", ODFD_TERMS),),
-        )
-
-    if re.fullmatch(_OVERVIEW + r"(?:ondc|(?:the )?open network for digital commerce)(?: mean)?", overview):
-        return Journey(
-            "ONDC stands for Open Network for Digital Commerce. It connects buyers and sellers across "
-            "participating apps, so shoppers can buy from sellers even when they use different apps.",
-            (ONDC_GUIDE,),
-            (action("Read About ONDC", "view_ondc_guide", ONDC_GUIDE),),
-        )
-
     if re.search(r"\b(?:careers?|job\s+(?:openings?|vacanc\w*|opportunities|application)|"
                  r"jobs\b(?!\s+(?:report|data|market))|hiring|internships?|work\s+(?:for|at|with)\s+"
                  r"(?:you|au\b)|apply\s+for\s+(?:a\s+)?job)\b", q):
@@ -145,11 +130,12 @@ def customer_journey(question, products):
         actions.append(action("Compare Credit Cards", "compare_credit_cards", SITE + CARDS_PATH))
         return Journey("\n\n".join(sections), (CARD_APPLICATION_GUIDE, APP_FAQ), tuple(actions), "credit_card")
 
-    if loan and (_APPLICATION.search(q) or re.fullmatch(
-        r"(?:tell me about\s+|what (?:is|are)\s+|(?:our|your|au sfb)\s+)?(?:personal loans?|pl)[ ?.!]*", q
+    loan_application = _APPLICATION.search(q) or _PERSONAL_LOAN_REQUEST.fullmatch(overview)
+    if loan and (loan_application or re.fullmatch(
+        _OVERVIEW + r"(?:(?:our|your) )?(?:personal loans?|pl)", overview
     )) and not re.search(r"\b(?:rates?|eligib\w*|documents?|charges?|fees?)\b", q):
         url = SITE + PERSONAL_LOAN_PATH
-        if _APPLICATION.search(q):
+        if loan_application:
             answer = (
                 "You can start a personal loan application on our website. Enter your details and follow "
                 "the eligibility and document verification steps. If you already bank with us, sign in to "

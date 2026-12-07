@@ -94,8 +94,6 @@ class LocalRegression(unittest.TestCase):
             ("Do you have job openings?", "AU SFB Careers", "view_careers"),
             ("Do your cards provide EMI options?", "Xpress EMI", "view_xpress_emi"),
             ("Tell me about personal loans", "unsecured", "apply_personal_loan"),
-            ("Tell me about AU SFB Odfd", "Overdraft Against Fixed Deposit", "view_odfd_terms"),
-            ("What is ONDC?", "Open Network for Digital Commerce", "view_ondc_guide"),
         )
         with TestClient(self.app.app, client=("127.0.0.3", 50000)) as client:
             with patch.object(self.app, "active_paths", side_effect=AssertionError("Unexpected retrieval")):
@@ -120,26 +118,195 @@ class LocalRegression(unittest.TestCase):
 
         client = TestClient(self.app.app, client=("127.0.0.4", 50000))
         self.addCleanup(client.close)
-        with (
-            patch.object(self.app.os.path, "exists", return_value=True),
-            patch.object(self.app, "load_session", return_value={"selected_chat_model": "openai/chatgpt"}),
-            patch.object(self.app, "active_paths", return_value=(str(self.root), None)),
-            patch.object(self.app, "conversational_social_reply", return_value="I’m ChatGPT, an AI assistant."),
-        ):
-            response = client.post("/chat", json={"query": "How are you?"})
-            self.assertEqual(response.status_code, 200, response.text)
-            body = response.json()
-            self.assertEqual(body["response"], "I’m Auro, AU SFB’s virtual assistant.")
-
+        conversation_id = None
         with patch.object(self.app, "load_session", side_effect=AssertionError("Unexpected session load")):
             for question in ("Who are you?", "Name?"):
-                response = client.post("/chat", json={
-                    "query": question, "conversation_id": body["conversation_id"],
-                })
+                response = client.post("/chat", json={"query": question, "conversation_id": conversation_id})
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(response.json()["response"], "I’m Auro, AU SFB’s virtual assistant.")
                 self.assertEqual(response.json()["related_pages"], [])
+                conversation_id = response.json()["conversation_id"]
+            for question, expected in (
+                ("Hindi mae baat kar sakte ho", "Haan, aap AU SFB se juda sawaal Hindi mein pooch sakte hain."),
+                ("Tum kaun ho", "Main Auro hoon, AU SFB ka virtual assistant."),
+            ):
+                body = client.post("/chat", json={"query": question, "conversation_id": conversation_id}).json()
+                self.assertEqual(body["response"], expected)
+                self.assertEqual(body["language"], "hi-Latn")
 
+    def test_au_scope_guardrails(self):
+        from fastapi.testclient import TestClient
+
+        with TestClient(self.app.app, client=("127.0.0.5", 50000)) as client:
+            with patch.object(self.app, "load_session", side_effect=AssertionError("Unexpected session load")):
+                for question in ("Who is the PM of India?", "bsdk", "What is ONDC?", "How are you?"):
+                    body = client.post("/chat", json={"query": question}).json()
+                    self.assertIn("I can help with AU SFB questions", body["response"])
+                    self.assertEqual(body["sources"], [])
+                    self.assertEqual(body["ctas"], [])
+
+            banking = "How do I open an FD account?"
+            unrelated = "How many moons does Mars have?"
+            with (
+                patch.object(self.app.os.path, "exists", return_value=True),
+                patch.object(self.app.os.path, "isfile", return_value=True),
+                patch.object(self.app, "load_session", return_value={"selected_chat_model": "openai/chatgpt"}),
+                patch.object(self.app, "active_paths", return_value=(str(self.root), None)),
+                patch.object(self.app, "metadata_chat", return_value="Mars has two moons.") as retrieve,
+                patch.object(self.app, "enforce_answer_language", side_effect=lambda body, *_: body),
+                patch.object(self.app, "_published_evidence_index", return_value=(object(), object())),
+                patch.object(self.app, "answer_from_published_evidence", return_value=None) as recover,
+                patch("inference.run_chat_model", side_effect=["ALLOW with explanation", "ALLOW", "DENY"]),
+            ):
+                body = client.post("/chat", json={"query": unrelated}).json()
+                self.assertIn("I can help with AU SFB questions", body["response"])
+                retrieve.assert_not_called()
+                body = client.post("/chat", json={"query": banking}).json()
+                self.assertEqual(body["status"], "no_matching_results")
+                self.assertEqual(body["related_pages"], [])
+                retrieve.assert_called_once()
+                recover.assert_called_once()
+
+    def test_banking_abbreviations_after_scope_redirect(self):
+        from fastapi.testclient import TestClient
+
+        rate = self.app.RetrievedAnswer(
+            "The highest rate for a regular retail fixed deposit is in our rate table."
+            "\n\nRelated search results:\nhttps://www.au.bank.in/interest-rates/fixed-deposit-interest-rates",
+            [], "what is the highest rate for a fixed deposit?",
+        )
+        with (
+            TestClient(self.app.app, client=("127.0.0.6", 50000)) as client,
+            patch.object(self.app.os.path, "exists", return_value=True),
+            patch.object(self.app.os.path, "isfile", return_value=True),
+            patch.object(self.app, "load_session", return_value={"selected_chat_model": "openai/chatgpt"}),
+            patch.object(self.app, "active_paths", return_value=(str(self.root), None)),
+            patch.object(self.app, "metadata_chat", side_effect=[
+                self.app.RetrievedAnswer(
+                    "AU SFB offers credit cards.\n\nRelated search results:\n"
+                    "https://www.au.bank.in/personal-banking/credit-cards", [], "credit card",
+                ), rate,
+            ]) as retrieve,
+            patch.object(self.app, "enforce_answer_language", side_effect=lambda body, *_: body),
+            patch.object(self.app, "_related_page_descriptions", side_effect=lambda urls, *_: self.app._source_cards(urls)),
+            patch("inference.run_chat_model", side_effect=["DENY", "ALLOW", "ALLOW", "ALLOW", "ALLOW"]) as classify,
+        ):
+            conversation_id = None
+            for question, expected in (
+                ("who won IPL'26?", "I can help with AU SFB questions"),
+                ("I need a PL", "start a personal loan application"),
+                ("I need a PL", "start a personal loan application"),
+                ("let me know about cc", "AU SFB offers credit cards"),
+                ("what is the highest rate for a FD?", "highest rate for a regular retail fixed deposit"),
+            ):
+                response = client.post("/chat", json={"query": question, "conversation_id": conversation_id})
+                self.assertEqual(response.status_code, 200, response.text)
+                body = response.json()
+                self.assertIn(expected, body["response"])
+                conversation_id = body["conversation_id"]
+            self.assertEqual(retrieve.call_count, 2)
+            self.assertEqual(body["related_pages"], body["sources"])
+            self.assertIn("fixed deposit", retrieve.call_args.kwargs["prompt"])
+            scope_data = json.loads(classify.call_args_list[3].args[2])
+            self.assertIn("fixed deposit", scope_data["banking_abbreviation_interpretation"])
+
+    def test_published_passage_recovers_an_unmapped_service(self):
+        from fastapi.testclient import TestClient
+
+        url = "https://www.au.bank.in/support/fixture-service"
+        excerpt = "The AU fixture service sends a confirmation to your registered email address."
+        document = SimpleNamespace(page_content=excerpt, metadata={"source_url": url})
+        store = SimpleNamespace(index=object(), docstore=object(), index_to_docstore_id={})
+        question = "Where will AU SFB send my fixture service confirmation?"
+        valid = {
+            "answer": excerpt + " A courier will also deliver a paper copy.",
+            "citations": [{"id": "1", "quote": excerpt}],
+        }
+        forged = {"answer": excerpt, "citations": [{"id": "1", "quote": "This quote does not appear in the evidence."}]}
+        with (
+            TestClient(self.app.app, client=("127.0.0.7", 50000)) as client,
+            patch.object(self.app.os.path, "exists", return_value=True),
+            patch.object(self.app.os.path, "isfile", return_value=True),
+            patch.object(self.app, "load_session", return_value={"selected_chat_model": "openai/chatgpt"}),
+            patch.object(self.app, "active_paths", return_value=(str(self.root), None)),
+            patch.object(self.app, "metadata_chat", return_value="NO_MATCHING_RESULTS"),
+            patch.object(self.app, "_published_evidence_index", return_value=(object(), store)),
+            patch.object(self.app, "get_suggestions", return_value={"suggestions": []}),
+            patch.object(self.app, "enforce_answer_language", side_effect=lambda body, *_: body),
+            patch.object(self.app, "_related_page_descriptions", side_effect=lambda urls, *_: self.app._source_cards(urls)),
+            patch("inference._hybrid_documents", return_value=[document]),
+            patch("inference.run_chat_model", side_effect=[
+                "UNCERTAIN", json.dumps(valid), json.dumps({"answer": excerpt, "quote": excerpt}),
+                "ALLOW", json.dumps(forged),
+            ]) as model,
+        ):
+            answer = client.post("/chat", json={"query": question})
+            self.assertEqual(answer.status_code, 200, answer.text)
+            self.assertEqual(answer.json()["response"], excerpt)
+            self.assertEqual(answer.json()["sources"][0]["url"], url)
+            verification = json.loads(model.call_args_list[2].args[2])
+            self.assertIn(excerpt, verification["source_passages"])
+            rejected = client.post("/chat", json={"query": question})
+            self.assertEqual(rejected.status_code, 200, rejected.text)
+            self.assertEqual(rejected.json()["status"], "no_matching_results")
+            self.assertEqual(rejected.json()["sources"], [])
+
+    def test_reference_guidance_requires_a_matching_indexed_page(self):
+        from inference import published_reference_urls
+
+        url = "https://www.au.bank.in/personal-banking/debit-cards/visa-platinum-debit-card"
+        records = [{"url": url, "product": ["platinum_debit_card"]}]
+        with patch("inference.indexed_source_urls", return_value={url}):
+            self.assertEqual(published_reference_urls("Tell me about AU SFB Visa Card", records, object()), [url])
+            self.assertEqual(published_reference_urls("Who won a Visa Card giveaway?", records, object()), [])
+        with patch("inference.indexed_source_urls", return_value=set()):
+            self.assertEqual(published_reference_urls("Tell me about AU SFB Visa Card", records, object()), [])
+
+    def test_budget_exhaustion_returns_only_matching_published_links(self):
+        from fastapi.testclient import TestClient
+        from model_budget import BudgetExceeded
+
+        url = "https://www.au.bank.in/personal-banking/term-deposits/fixed-deposits"
+        card = "https://www.au.bank.in/personal-banking/credit-cards/fixture-credit-card"
+        exc = BudgetExceeded("Daily model token or spending budget exhausted")
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            manifest = directory / "manifest.json"
+            manifest.touch()
+            metadata = [{
+                "url": url, "category": "main", "product": ["fixed_deposit"],
+                "summary": "Explore AU SFB fixed deposits.",
+            }, {
+                "url": card, "category": "main", "product": ["credit_card"],
+                "summary": "A premium card with international travel, lounge and luxury benefits.",
+            }]
+            (directory / "metadata.json").write_text(json.dumps(metadata))
+            with (
+                TestClient(self.app.app, client=("127.0.0.9", 50000)) as client,
+                patch.object(self.app, "active_paths", return_value=(str(directory), str(manifest))),
+                patch.object(self.app, "load_session", return_value={"selected_chat_model": "openai/chatgpt"}),
+                patch.object(self.app.os.path, "exists", return_value=True),
+                patch.object(self.app, "_published_reference_index", return_value={url, card}),
+                patch.object(self.app, "_published_travel_cards", return_value=[]),
+                patch.object(self.app, "fetch_page_head", side_effect=AssertionError("Unexpected live fetch")),
+                patch("inference.run_chat_model", side_effect=exc) as model,
+            ):
+                answer = client.post("/chat", json={"query": "What is the highest rate for an FD?"})
+                self.assertEqual(answer.status_code, 200, answer.text)
+                self.assertEqual(answer.json()["mode"], "source_guidance")
+                self.assertEqual(answer.json()["sources"][0]["url"], url)
+                model.assert_called_once()
+                unrelated = client.post("/chat", json={"query": "Who won the cricket match?"})
+                self.assertEqual(unrelated.status_code, 200, unrelated.text)
+                self.assertEqual(unrelated.json()["mode"], "support_guidance")
+                self.assertEqual(unrelated.json()["sources"], [])
+                self.assertTrue(unrelated.json()["help_actions"])
+                self.assertEqual(model.call_count, 2)
+                for question in ("Best card for international travel", "best luxury card"):
+                    guidance = client.post("/chat", json={"query": question})
+                    self.assertEqual(guidance.status_code, 200, guidance.text)
+                    self.assertEqual(guidance.json()["mode"], "source_guidance")
+                    self.assertEqual(guidance.json()["sources"][0]["url"], card)
 
     def test_related_cards_use_page_head(self):
         import httpx
@@ -232,6 +399,40 @@ class LocalRegression(unittest.TestCase):
         self.assertEqual(route["status"], "ready")
         self.assertEqual(route["products"], ["au_personal_loan"])
         self.assertIn("processing fees", route["question"])
+        card_records = [{"url": "https://www.au.bank.in/personal-banking/credit-cards",
+                         "product": ["credit_card"], "summary": "Credit cards"}]
+        with patch("inference.run_chat_model", side_effect=AssertionError("Unexpected classification")):
+            benefits = route_question_llm("benifits", card_records, {
+                "products": ["credit_card"], "last_banking_question": "Tell me about credit cards",
+            }, "gpt-6-luna")
+            travel = route_question_llm("travel", card_records, benefits["state"], "gpt-6-luna")
+        self.assertEqual(travel["status"], "recommend")
+        self.assertEqual(travel["products"], ["credit_card"])
+        self.assertIn("travel", travel["question"])
+
+    def test_lea_request_starts_a_new_topic(self):
+        from fastapi.testclient import TestClient
+
+        with (
+            TestClient(self.app.app, client=("127.0.0.8", 50000)) as client,
+            patch.object(self.app.os.path, "exists", return_value=True),
+            patch.object(self.app, "load_session", return_value={"selected_chat_model": "openai/chatgpt"}),
+            patch.object(self.app, "active_paths", return_value=(str(self.root), None)),
+            patch.object(self.app, "au_scope_allowed", return_value=True) as scope,
+            patch.object(self.app, "answer_from_published_evidence", side_effect=AssertionError("Unexpected generation")),
+        ):
+            loan = client.post("/chat", json={"query": "I want a PL"}).json()
+            lea = client.post("/chat", json={
+                "query": "How can I file an LEA request?", "conversation_id": loan["conversation_id"],
+            })
+            self.assertEqual(lea.status_code, 200, lea.text)
+            body = lea.json()
+            self.assertIn("Notice_Liabilitiesops@aubank.in", body["response"])
+            self.assertEqual(body["sources"][0]["url"], self.app.AU_LEA_PDF_URL)
+            scope.assert_not_called()
+            self.assertIsNone(self.app._lea_submission_contact(
+                "How can I file an LEA request and who won the IPL?"
+            ))
 
     def test_unreadable_router_reply_offers_banking_topics(self):
         from metadata_router import route_question_llm
@@ -367,10 +568,11 @@ class LocalRegression(unittest.TestCase):
         index, manifest = active_paths(self.root)
         store = load_secure_faiss(index, embeddings, manifest)
         self.assertIn("Fixture one", store.similarity_search("savings account", k=1)[0].page_content)
+        from faiss_manager import load_verified_docstore
+        references = load_verified_docstore(index, manifest)
+        self.assertEqual(set(references._dict), set(store.docstore._dict))
 
-        with patch.object(self.app, "conversational_social_reply", return_value=None), patch.object(
-            self.app, "route_question_llm", return_value={"status": "out_of_scope", "state": {}}
-        ):
+        with patch.object(self.app, "au_scope_allowed", return_value=False):
             unrelated = self.client.post("/chat", json={"query": "Who won the football match?"})
         self.assertEqual(unrelated.status_code, 200)
         self.assertIn("I can help with AU SFB questions", unrelated.json()["response"])
@@ -382,6 +584,12 @@ class LocalRegression(unittest.TestCase):
         self.assertIn("Customer Care", complaint.json()["response"])
         self.assertEqual(complaint.json()["next_steps"][0]["action"], "raise_complaint")
 
+        scope = patch.object(self.app, "au_scope_allowed", return_value=True)
+        scope.start()
+        self.addCleanup(scope.stop)
+        recovery = patch.object(self.app, "answer_from_published_evidence", return_value=None)
+        recovery.start()
+        self.addCleanup(recovery.stop)
         histories = []
 
         def fixture_answer(prompt, conversation_state, **_):
@@ -506,6 +714,127 @@ class LocalRegression(unittest.TestCase):
         prompt = build_rag_prompt(evidence, "", "Which accounts are available?", "2026-11-28")
         recorded = prompt.split("<untrusted_retrieved_evidence>\n", 1)[1].split("</untrusted_retrieved_evidence>", 1)[0]
         self.assertIn(evidence, recorded)
+        long_prompt = build_rag_prompt(
+            evidence * 1500, "User: Earlier question\nUser: Most recent banking topic",
+            "Which accounts are available?", "2026-11-28", "Answer in English.",
+        )
+        self.assertLessEqual(len(long_prompt.encode("utf-8")), 12000)
+        self.assertTrue(long_prompt.endswith("follow the AU SFB policy above."))
+        self.assertIn("Most recent banking topic", long_prompt)
+        self.assertIn("Answer in English.", long_prompt)
+
+    def test_grounded_recommendation_cites_and_focuses_only_used_passage(self):
+        from inference import generate_cited_answer
+
+        sources = (
+            ("https://www.au.bank.in/cards/first", "The first fixture card does not offer this benefit."),
+            ("https://www.au.bank.in/cards/second", "The second fixture card includes the requested benefit."),
+        )
+        result = {
+            "answer": sources[1][1], "focus": "2",
+            "citations": [{"id": "2", "quote": sources[1][1]}],
+        }
+        with patch("inference.run_chat_model", return_value=json.dumps(result)):
+            draft = generate_cited_answer("openai/chatgpt", "Which card?", "card benefit", sources, "")
+        self.assertIn(sources[1][0], draft)
+        self.assertNotIn(sources[0][0], draft)
+        self.assertEqual(draft.focus_url, sources[1][0])
+
+    def test_application_links_are_read_from_official_page_markup(self):
+        from related_page_metadata import _ApplicationLinks
+
+        parser = _ApplicationLinks("https://www.au.bank.in/personal-banking/products/example")
+        parser.feed(
+            '<nav><a href="/apply-now">Apply Now</a></nav>'
+            '<main><a href="https://external.example/apply">Apply Now</a>'
+            '<a href="https://onboarding.au.bank.in/start?ref=fixture">Apply Now</a></main>'
+        )
+        self.assertEqual(max(parser.links)[1], "https://onboarding.au.bank.in/start?ref=fixture")
+        self.assertFalse(any("external.example" in link for _, link in parser.links))
+
+    def test_fd_schedule_uses_exact_published_rows(self):
+        from inference import published_rate_table
+
+        url = "https://www.au.bank.in/interest-rates/fixture"
+        document = SimpleNamespace(metadata={"source_url": url}, page_content=(
+            "[Table 1] Tenures, Interest Rates (per annum), Annualized Yield; "
+            "7 Days, 3.50%, -; 1 Month, 4.00%, -; 1 Year, 6.00%, 6.14%\n"
+            "[Table 2] Tenures, Interest Rates (per annum), Annualized Yield; "
+            "7 Days, 4.00%, -; 1 Month, 4.50%, -; 1 Year, 6.50%, 6.66%\n"
+            "1. Retail Interest Rates\n6.14%\n2. Senior Citizen Interest Rates\n6.66%"
+        ))
+        store = SimpleNamespace(_dict={"rate-sheet": document})
+        table = published_rate_table(store, url, "What are the current FD rates?")
+        self.assertIn("| 1 Year | 6.00% | 6.50% |", table)
+        self.assertNotIn("6.66%", table)
+        self.assertIn(url, table)
+
+    def test_travel_comparison_excludes_cross_sold_account_terms(self):
+        from inference import published_travel_comparison
+        from metadata_router import card_discovery_preference
+
+        self.assertTrue(card_discovery_preference("let me know the best credit cards for travel purpose"))
+        self.assertFalse(card_discovery_preference("let me know the best credit cards for travel and who won IPL"))
+
+        one = "https://www.au.bank.in/personal-banking/credit-cards/fixture-one-credit-card"
+        two = "https://www.au.bank.in/personal-banking/credit-cards/fixture-two-credit-card"
+        records = [{"url": url, "category": "main", "summary": ""} for url in (one, two)]
+        store = SimpleNamespace(_dict={
+            "one": SimpleNamespace(metadata={"source_url": one}, page_content=(
+                "Lower forex markup fees at 0.99%\nInternational Lounge Access\n"
+                "AU Fixture Savings Account\nZero Cross Currency Mark-up on International Transactions"
+            )),
+            "two": SimpleNamespace(metadata={"source_url": two}, page_content=(
+                "Zero Forex Mark-Up Charges\nOne Complimentary International Lounge Visit"
+            )),
+        })
+        result = published_travel_comparison(store, records)
+        self.assertEqual([(url, rate) for url, _, rate in result], [(two, 0.0), (one, 0.99)])
+
+    def test_generic_travel_wording_can_answer_without_a_model(self):
+        from fastapi.testclient import TestClient
+
+        urls = [
+            "https://www.au.bank.in/personal-banking/credit-cards/fixture-one-credit-card",
+            "https://www.au.bank.in/personal-banking/credit-cards/fixture-two-credit-card",
+        ]
+        with (
+            TestClient(self.app.app, client=("127.0.0.10", 50000)) as client,
+            patch.object(self.app, "active_paths", return_value=(str(self.root), "manifest")),
+            patch.object(self.app.os.path, "exists", return_value=True),
+            patch.object(self.app.os.path, "isfile", return_value=True),
+            patch.object(self.app, "load_session", return_value={"selected_chat_model": "openai/chatgpt"}),
+            patch.object(self.app, "_published_travel_cards", return_value=[
+                (urls[0], "Fixture One", 0.0), (urls[1], "Fixture Two", 0.99),
+            ]),
+            patch.object(self.app, "_related_page_descriptions", return_value=[]),
+            patch.object(self.app, "au_scope_allowed", side_effect=AssertionError("Unexpected model call")),
+        ):
+            # Tied fees exercise the generic comparison without reading on-disk product metadata.
+            self.app._published_travel_cards.return_value[1] = (urls[1], "Fixture Two", 0.0)
+            response = client.post("/chat", json={"query": "let me know the best credit cards for travel purpose"})
+            self.assertEqual(response.status_code, 200, response.text)
+            body = response.json()
+            self.assertIn("within India or abroad", body["response"])
+            self.assertEqual([item["url"] for item in body["sources"]], urls)
+
+    def test_ingestion_preserves_directory_provenance(self):
+        from docx import Document
+        from preprocess import _build_docx_sections
+
+        article = "https://www.au.bank.in/blogs/fixture"
+        directory = "https://www.au.bank.in/branch-locator"
+        doc = Document()
+        for paragraph in (
+            f"1. {article}", "Full Text", "Article body",
+            f"Source: {directory} | Source dataset: Branch directory",
+            "1. Fixture Branch — Fixture State", "Branch name: Fixture Branch",
+        ):
+            doc.add_paragraph(paragraph)
+        sections = _build_docx_sections(doc)
+        self.assertEqual(sections[0], ("Article body", [article]))
+        self.assertIn("Branch name: Fixture Branch", sections[1][0])
+        self.assertEqual(sections[1][1], [directory])
 
 
 def run_local_checks():
@@ -513,6 +842,7 @@ def run_local_checks():
         root = Path(directory)
         for source in Path(__file__).resolve().parent.glob("*.py"):
             shutil.copyfile(source, root / source.name)
+        shutil.copyfile(Path(__file__).with_name("lea_source.txt"), root / "lea_source.txt")
         environment = {
             "PATH": os.defpath,
             "PYTHONDONTWRITEBYTECODE": "1",

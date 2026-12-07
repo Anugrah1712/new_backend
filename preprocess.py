@@ -219,6 +219,13 @@ def _build_docx_sections(docx):
                     sections.append((content, [current_url]))
 
         for text, _ in paragraphs:
+            directory_source = re.match(r"^Source:\s*(https://\S+)\s*\|\s*Source dataset:", text, re.I)
+            if directory_source and is_approved_source_url(directory_source[1]):
+                flush()
+                current_url = normalize_url(directory_source[1])
+                current_lines = []
+                mode = "full_text"
+                continue
             match = heading_pattern.fullmatch(text)
 
             if match:

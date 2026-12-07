@@ -373,11 +373,27 @@ def route_question(question, records, conversation_state=None):
         state.update(product=None,products=[],pending_question=question)
         return {"status":"clarify","response":"Which product are you referring to?","state":state}
     return {"status":"unsupported","response":"Sorry, I don't have information about that product in the available knowledge base.","state":state}
+def card_discovery_preference(question):
+    """Recognize a standalone, generic card recommendation request."""
+    words = set(normalize_product(question).split())
+    preferences = {"travel", "international", "foreign", "overseas", "abroad", "forex", "lounge",
+                   "luxury", "premium", "rewards", "cashback", "dining", "travels", "free",
+                   "lifetime", "lowest", "annual", "types", "variants", "options"}
+    framing = {"au", "sfb", "bank", "a", "the", "of", "which", "what", "is", "are", "best",
+               "good", "suitable", "recommend", "for", "me", "i", "want", "need", "and",
+               "with", "credit", "card", "cards", "access", "benefits", "fee", "fees", "zero",
+               "has", "help", "suited", "domestic", "available", "offered", "batao", "ke",
+               "let", "know", "tell", "about", "purpose", "purposes"}
+    return bool(words & {"card", "cards"} and words & preferences and words <= preferences | framing)
+
+
 def recommendation_candidates(question, family, records, indexed_urls=None, limit=24):
     """Discover real indexed product pages, not just broad explainer blogs."""
     available = {normalize_url(u) for u in indexed_urls} if indexed_urls is not None else None
     q = normalize_product(question)
-    is_travel = bool(re.search(r"\b(travel|foreign|international|forex|abroad)\b",q))
+    is_travel = bool(re.search(r"\b(travels?|foreign|international|forex|abroad)\b", q))
+    overseas = bool(re.search(r"\b(?:foreign|international|forex|abroad|overseas)\b", q))
+    is_premium = bool(re.search(r"\b(?:luxury|premium)\b", q))
     generic_terms = set("about available bank best card cards compare credit details explore options recommend show suitable".split())
     card_needs = {word for word in q.split() if len(word) > 2 and word not in generic_terms}
     is_free = bool(re.search(r"\b(lifetime free|no annual fee|zero annual fee|free credit card)\b",q))
@@ -392,9 +408,23 @@ def recommendation_candidates(question, family, records, indexed_urls=None, limi
         if family=='card' and ('/credit-cards/' in url or '/credit-card/' in url):score+=3
         if family=='account' and ('/savings-account/' in url or '/accounts/' in url):score+=3
         if '/blogs/' in url:score-=5
+        if family == "account" and re.search(r"\bstudents?\b", q):
+            score += 8 * sum(term in (url + " " + summary + " " + names)
+                             for term in ("student", "zero balance", "no minimum balance"))
+            if "student_account" in names or "student_savings_account" in names:
+                score += 16
         if is_travel:
-            for token in ('forex','travel','international','lounge','cross currency','zero forex'):
-                if token in (url+' '+summary+' '+names):score+=1
+            for token in ("forex", "travel", "international", "lounge", "cross currency", "zero forex"):
+                if token in (url + " " + summary + " " + names):
+                    score += 3 if overseas else 2
+            if "travel booking" in summary:
+                score += 5
+            if re.search(r"\b(?:for nris?|nri customers|icsi membership|chartered accountants)\b", summary) and not re.search(
+                r"\b(?:nri|icsi|chartered accountant)\b", q
+            ):
+                score -= 12
+        if is_premium:
+            score += 3 * sum(term in (url + " " + summary) for term in ("premium", "luxury", "concierge", "lounge"))
         if family == 'card':
             descriptors = set(normalize_product(url).split()) | set(summary.split())
             score += 3 * len(card_needs & descriptors)
@@ -599,16 +629,30 @@ def _is_contextual_followup(question, pending_question=None):
 
 def _attribute_followup(question):
     q = normalize_product(question)
+    q = re.sub(r" (?:for|on|of) (?:this|that|the same) (?:card|loan|account|deposit|product)$", "", q)
     if len(q.split()) > 14:
         return False
+    if re.search(r"\b(?:apply|applic\w*|book|open)\b", q):
+        allowed = {"i", "we", "want", "need", "to", "apply", "book", "open", "it", "this", "now",
+                   "right", "away", "can", "could", "you", "send", "me", "the", "a", "link", "share",
+                   "please", "application", "applicxation", "mujhe", "abhi", "turant", "karna",
+                   "hai", "do", "karo", "mean"}
+        if set(q.split()) <= allowed:
+            return True
+    if re.search(r"\b(?:no objection certificate|closure certificate)\b", q) and set(q.split()) <= {
+        "no", "objection", "closure", "certificate", "give", "send", "issue", "get",
+        "can", "you", "me", "my", "the", "a", "mujhe", "tum", "dedo", "de", "do",
+    }:
+        return True
     return bool(re.fullmatch(
         r"(?:(?:and|also|what about|how about|what (?:is|are) (?:the|its|their)|"
         r"do (?:i|we) need|can (?:i|we) get) )?"
         r"(?:the |its |their )?"
         r"(?:eligibility(?: criteria)?|(?:required )?documents(?: required)?|"
-        r"(?:joining |annual |renewal |processing )?(?:fees?|charges?)|"
+        r"(?:joining |annual |renewal |processing )?(?:fees?(?: and charges?)?|charges?)|"
         r"(?:interest )?rates?|tenure|(?:repayment |payment )?options|"
-        r"benefits?|(?:airport )?lounge access|reward points|cashback|"
+        r"benefits?|benifits?|(?:airport )?lounge(?: access)?|reward points|cashback|"
+        r"(?:international |foreign )?travel(?: benefits?)?|forex(?: (?:charges?|fees?))?|"
         r"(?:credit |transaction )?limits?|minimum (?:income|salary))",
         q,
     ))
@@ -707,19 +751,36 @@ def route_question_llm(question, records, conversation_state=None, chat_model=No
         question_for_matching = question
     # An explicit, unambiguous product request is resolved from the catalog
     # BEFORE LLM classification. Never invent a product absent from metadata.
-    explicit = _explicitly_named_products(question_for_matching, distinct_products(records))
+    catalog_ids = distinct_products(records)
+    explicit = _explicitly_named_products(question_for_matching, catalog_ids)
     q_norm = normalize_product(question)
     is_comparison = bool(re.search(r"\b(compare|comparison|versus|vs|difference between)\b", q_norm))
     specific = [p for p in explicit if p not in {"loan", "account", "deposit", "card", "credit_card"}]
+    if len(specific) > 1:
+        page_products = set()
+        for record in records:
+            path = urlsplit(record["url"]).path
+            slug = normalize_product(path.rsplit("/", 1)[-1]).removeprefix("au ")
+            if record["category"].lower() != "main" or len(record["product"]) != 1:
+                continue
+            product = canonical_product(record["product"][0])
+            if product in specific and len(slug.split()) >= 3 and _mentioned(q_norm, slug):
+                page_products.add(product)
+        if len(page_products) == 1:
+            specific = list(page_products)
     if len(specific) == 1 and not is_comparison:
-        catalog_ids = distinct_products(records)
         matching = [p for p in catalog_ids if canonical_product(p) == specific[0]]
         if matching:
             chosen = specific[0] if specific[0] in matching else matching[0]
+            resolved = question
+            pending = state.get("pending_question")
+            label_words = set(normalize_product(chosen).split())
+            if pending and set(q_norm.split()) <= label_words | {"it", "is", "a", "hai", "mera", "au", "sfb"}:
+                resolved = f"{pending}\nProduct specified by user: {question}"
             state.update(products=[chosen], product=chosen, pending_question=None,
-                         last_banking_question=question)
+                         last_banking_question=resolved)
             return {"status": "ready", "intent": "single", "products": [chosen],
-                    "product": chosen, "question": question, "state": state}
+                    "product": chosen, "question": resolved, "state": state}
     # Deterministic threshold beats LLM inference for financial product routing.
     if bulk_fd_amount(question):
         ids = {p for r in records for p in r.get("product", [])}
@@ -733,8 +794,23 @@ def route_question_llm(question, records, conversation_state=None, chat_model=No
     catalog = {str(product).strip(): [] for record in records
                for product in record.get("product", []) if str(product).strip()}
     previous_products = [p for p in state.get("products", []) if p in catalog]
+    family = _recommendation_family(question)
+    known_discovery = ("credit_card" if card_discovery_preference(question) else
+                       "savings_account" if family == "account" and _recommendation_intent(question) else None)
+    if known_discovery in catalog:
+        family = "card" if known_discovery == "credit_card" else "account"
+        state.update(products=[known_discovery], product=known_discovery,
+                     pending_question=None, last_banking_question=question)
+        resolved = f"Compare AU SFB {known_discovery.replace('_', ' ')} options for this request: {question}"
+        return {"status": "recommend", "intent": "recommendation", "family": family,
+                "products": [known_discovery], "question": resolved, "state": state}
     if previous_products and not state.get("pending_question") and _attribute_followup(question):
         labels = ", ".join(p.replace("_", " ") for p in previous_products)
+        if previous_products == ["credit_card"] and re.search(r"\b(?:travel|lounge|forex)\b", q_norm):
+            resolved = f"Compare AU SFB credit cards for this preference: {q_norm}."
+            state["last_banking_question"] = resolved
+            return {"status": "recommend", "intent": "recommendation", "family": "card",
+                    "products": previous_products, "question": resolved, "state": state}
         resolved = f"{question}\nProduct already discussed: {labels}"
         state["last_banking_question"] = resolved
         return {"status": "ready", "intent": "comparison" if len(previous_products) > 1 else "single",
@@ -761,6 +837,7 @@ Return ONLY a JSON object, no prose or code fences:
 - For out_of_scope set intent=general, products=[], and never ask for a product.
 - The product catalog is authoritative. Select only exact IDs from it; never invent IDs.
 - Understand synonyms, plural/singular, misspellings, Hindi, Hinglish, and other Indian languages.
+- Interpret a loan for personal use as personal lending when the catalog supports it. Treat words meaning now or immediately as timing, unless the user explicitly names a product containing that word.
 - Select multiple products ONLY for an explicit comparison in the CURRENT question.
 - For intent=clarify, return products=[] and a brief clarification; NEVER list every candidate ID.
 - Reuse previous products for genuine follow-ups, including questions about their fees,

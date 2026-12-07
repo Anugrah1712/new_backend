@@ -16,6 +16,11 @@ _IDENTITY_QUESTION = re.compile(
     r"what (?:should|can) i call you|(?:please )?introduce yourself|"
     r"(?:are you|is this) (?:auro|chat\s*gpt|an ai(?: assistant)?))"
 )
+_HINDI_LANGUAGE_REQUEST = re.compile(
+    r"(?:(?:kya )?(?:(?:aap|tum) )?hindi (?:me|mein|mai|mae|main) "
+    r"(?:baat kar sakte (?:ho|hain)|bol sakte (?:ho|hain)|baat karo|jawab (?:do|dijiye))"
+    r"|(?:can (?:you|we) (?:speak|talk|chat)|please (?:reply|answer)|reply|answer) in hindi)"
+)
 _PROVIDER_IDENTITY = re.compile(
     r"\b(?:chat[\s-]*gpt|openai(?:['’]s)?\s+(?:assistant|chatbot|model))\b",
     re.I,
@@ -32,8 +37,21 @@ def identity_answer(language):
 
 def identity_reply(question, language):
     q = _norm(question).replace("’", "'").rstrip(" ?!.")
+    if re.fullmatch(r"(?:tum|aap) (?:kaun|kon) (?:ho|hain)", q):
+        return identity_answer("hi-Latn")
+    if re.fullmatch(r"(?:आप|तुम) कौन (?:हैं|हो)", q):
+        return identity_answer("hi")
     if _IDENTITY_QUESTION.fullmatch(q):
         return identity_answer(language)
+    return None
+
+
+def language_support_reply(question):
+    q = _norm(question).rstrip(" ?!.।")
+    if _HINDI_LANGUAGE_REQUEST.fullmatch(q):
+        return "Haan, aap AU SFB se juda sawaal Hindi mein pooch sakte hain.", "hi-Latn"
+    if re.fullmatch(r"(?:क्या )?(?:आप )?हिंदी में (?:बात कर सकते हैं|जवाब दे सकते हैं|जवाब दीजिए)", q):
+        return "हाँ, आप AU SFB से जुड़ा सवाल हिंदी में पूछ सकते हैं।", "hi"
     return None
 
 
@@ -83,9 +101,30 @@ _ABUSE = re.compile(
     r"chutiya|chut|gaand|gandu|saale|harami|kamina)(?!\w)"
 )
 _BANKING_WORDS = re.compile(
-    r"(?i)\b(?:loan|personal\s+loan|pl|fd|account|bank|card|emi|upi|"
+    r"(?i)\b(?:loan|personal\s+loan|pl|cc|fd|account|bank|card|emi|upi|"
     r"pin|mpin|interest|rate|deposit|transfer|balance|kyc|payment|apply)\b"
 )
+
+_PRODUCT_ABBREVIATIONS = {
+    "pl": "personal loan",
+    "cc": "credit card",
+    "fd": "fixed deposit",
+    "odfd": "overdraft against fixed deposit",
+    "amb": "average monthly balance",
+    "noc": "no objection certificate",
+}
+_PRODUCT_ABBREVIATION_PATTERN = re.compile(
+    r"\b(?:" + "|".join(_PRODUCT_ABBREVIATIONS) + r")\b", re.I,
+)
+
+
+def expand_product_abbreviations(question):
+    expanded = _PRODUCT_ABBREVIATION_PATTERN.sub(
+        lambda match: _PRODUCT_ABBREVIATIONS[match.group().lower()],
+        question,
+    )
+    return re.sub(r"\bloans? for personal use\b", "personal loan", expanded, flags=re.I)
+
 _SOCIAL = re.compile(
     r"(?i)^\s*(?:hi|hii+|hey+|hello|yo|sup|what'?s\s*up|whatsup|"
     r"how(?:'s| is)\s*it\s*going|how\s*are\s*you(?:\s*doing)?|"
@@ -105,6 +144,15 @@ def scope_redirect(language):
     if language == "hi-Latn":
         return "Main AU Bank ke accounts, cards, deposits aur loans ke sawalon mein madad kar sakta hoon. Aap kya jaanna chahenge?"
     return "I can help with AU Bank questions about accounts, cards, deposits, and loans. What would you like to know?"
+
+
+def clearly_outside_bank_scope(question):
+    q = _norm(question).rstrip(" ?!.")
+    return bool(_ABUSE.fullmatch(q) or re.fullmatch(
+        r"(?:(?:who is|who's|name) (?:the )?(?:pm|prime minister) of (?:india|bharat)|"
+        r"(?:(?:what is|what's|explain|tell me about) )?(?:ondc|open network for digital commerce))",
+        q,
+    ))
 
 
 def opening_reply(question, language):

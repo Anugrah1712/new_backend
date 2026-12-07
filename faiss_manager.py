@@ -140,11 +140,8 @@ def create_integrity_manifest(index_dir, manifest_path):
     return manifest
 
 
-def load_secure_faiss(index_dir, embeddings, manifest_path):
-    import faiss
+def _verified_index_documents(index_dir, manifest_path):
     from langchain_core.documents import Document
-    from langchain_community.docstore.in_memory import InMemoryDocstore
-    from langchain_community.vectorstores import FAISS
 
     folder = Path(index_dir)
     manifest_file = Path(manifest_path)
@@ -174,12 +171,7 @@ def load_secure_faiss(index_dir, embeddings, manifest_path):
         checked_file(folder, "docstore.json", MAX_JSON_BYTES),
         MAX_JSON_BYTES, hashes["docstore.json"],
     )
-    raw_mapping = _read_json(
-        checked_file(folder, "mapping.json", MAX_JSON_BYTES),
-        MAX_JSON_BYTES, hashes["mapping.json"],
-    )
-
-    if not isinstance(raw_docs, dict) or not isinstance(raw_mapping, dict):
+    if not isinstance(raw_docs, dict):
         raise ValueError("Invalid JSON document store")
 
     documents = {}
@@ -204,6 +196,31 @@ def load_secure_faiss(index_dir, embeddings, manifest_path):
             page_content=content,
             metadata=metadata,
         )
+
+    return folder, hashes, documents
+
+
+def load_verified_docstore(index_dir, manifest_path):
+    """Read integrity-checked published passages without initializing FAISS or embeddings."""
+    from langchain_community.docstore.in_memory import InMemoryDocstore
+
+    _, _, documents = _verified_index_documents(index_dir, manifest_path)
+    return InMemoryDocstore(documents)
+
+
+def load_secure_faiss(index_dir, embeddings, manifest_path):
+    import faiss
+    from langchain_community.docstore.in_memory import InMemoryDocstore
+    from langchain_community.vectorstores import FAISS
+
+    folder, hashes, documents = _verified_index_documents(index_dir, manifest_path)
+    raw_mapping = _read_json(
+        checked_file(folder, "mapping.json", MAX_JSON_BYTES),
+        MAX_JSON_BYTES, hashes["mapping.json"],
+    )
+
+    if not isinstance(raw_mapping, dict):
+        raise ValueError("Invalid JSON index mapping")
 
     mapping = {}
 
