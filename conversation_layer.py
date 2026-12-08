@@ -12,7 +12,7 @@ def _norm(value):
 
 
 _IDENTITY_QUESTION = re.compile(
-    r"(?:name|who are you|what are you|what(?:'s| is) your name|your name|"
+    r"(?:name|who (?:are|r) (?:you|u)|what are you|what(?:'s| is) your name|your name|"
     r"what (?:should|can) i call you|(?:please )?introduce yourself|"
     r"(?:are you|is this) (?:auro|chat\s*gpt|an ai(?: assistant)?))"
 )
@@ -138,6 +138,25 @@ def is_casual_social(question):
     return bool(_SOCIAL.fullmatch(q)) and not _BANKING_WORDS.search(q)
 
 
+def social_reply(question):
+    q = _norm(question).replace("’", "'").rstrip(" ?!.")
+    if re.fullmatch(
+        r"(?:(?:today is|it's|it is) )?my (?:birthday|bday|b-day)(?: today)?", q
+    ):
+        return contextual_opening(q)
+    if not is_casual_social(q):
+        return None
+    if re.search(r"\b(?:what'?s\s*up|sup)\b", q):
+        return "Hey! I’m here if you need a hand."
+    if re.search(r"\bhow\b", q):
+        return "I’m doing well, thanks for asking! How can I help you today?"
+    if re.fullmatch(r"thanks|thank\s*you", q):
+        return "You’re welcome!"
+    if q == "good night":
+        return "Good night! Take care."
+    return "Hi! How can I help you today?"
+
+
 def scope_redirect(language):
     if language == "hi":
         return "मैं AU Bank के खातों, कार्ड, जमा और लोन से जुड़े सवालों में मदद कर सकता हूँ। आप क्या जानना चाहेंगे?"
@@ -148,7 +167,7 @@ def scope_redirect(language):
 
 def clearly_outside_bank_scope(question):
     q = _norm(question).rstrip(" ?!.")
-    return bool(_ABUSE.fullmatch(q) or re.fullmatch(
+    return bool(re.fullmatch(
         r"(?:(?:who is|who's|name) (?:the )?(?:pm|prime minister) of (?:india|bharat)|"
         r"(?:(?:what is|what's|explain|tell me about) )?(?:ondc|open network for digital commerce))",
         q,
@@ -162,8 +181,6 @@ def opening_reply(question, language):
         r"(?:(?:a|my|some|the)\s+)?(?:cup\s+of\s+)?(?:coffee|tea)\b", q
     ):
         return scope_redirect(language)
-    if re.fullmatch(r"(?:i have|i would like to (?:raise|make|file)|i (?:want|need) to (?:raise|make|file)) a complaint(?: (?:about|with) au bank)?[.!?]*", q):
-        return "I’m sorry to hear something went wrong. Could you tell me what happened so I can guide you to the right support?"
     return None
 
 def conversational_guardrail(question, language='en'):
@@ -171,12 +188,14 @@ def conversational_guardrail(question, language='en'):
     q = _norm(question)
     if not _ABUSE.search(q) or _BANKING_WORDS.search(q):
         return None
+    return respectful_reply(language)
+
+
+def respectful_reply(language):
     if language == 'hi-Latn':
         return ("Main madad ke liye yahan hoon. Kripya baat-cheet mein samman banaye "
                 "rakhein. Agar koi dikkat hai, bataiye—main madad karne ki koshish karunga.")
     if language == 'hi':
         return ("मैं आपकी मदद के लिए यहाँ हूँ। कृपया बातचीत सम्मानजनक रखें। "
                 "अगर कोई परेशानी है, तो बताइए—मैं मदद करने की कोशिश करूँगा।")
-    return ("I’m here to help, and I’m happy to hear what’s bothering you. "
-            "Please keep our conversation respectful so we can work through it together. "
-            "What happened?")
+    return "Please keep our conversation respectful. I’m here to help with AU SFB questions."

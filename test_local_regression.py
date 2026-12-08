@@ -68,7 +68,12 @@ class LocalRegression(unittest.TestCase):
             ("make me my coffee", "I can help with AU SFB questions"),
             ("where is my coffee?", "I can help with AU SFB questions"),
             ("What happened? Get me a coffee", "I can help with AU SFB questions"),
-            ("I have a complaint", "I’m sorry to hear something went wrong."),
+            ("what's up", "Hey!"),
+            ("How are you?", "thanks for asking"),
+            ("My birthday today", "Happy birthday!"),
+            ("who r u", "I’m Auro"),
+            ("I have a complaint", "Could you tell me what happened"),
+            ("I want to raise a complain against AU Bank", "Could you tell me what happened"),
         )
         with TestClient(self.app.app, client=("127.0.0.2", 50000)) as client, patch.object(
             self.app, "active_paths", side_effect=AssertionError("Unexpected retrieval")
@@ -84,6 +89,24 @@ class LocalRegression(unittest.TestCase):
                     if conversation_id:
                         self.assertEqual(response.json()["conversation_id"], conversation_id)
                     conversation_id = response.json()["conversation_id"]
+
+    def test_cheque_book_request_after_personal_loan(self):
+        from fastapi.testclient import TestClient
+
+        with TestClient(self.app.app, client=("127.0.0.11", 50000)) as client, patch.object(
+            self.app, "active_paths", side_effect=AssertionError("Unexpected retrieval")
+        ):
+            loan = client.post("/chat", json={"query": "How can I get a personal loan?"})
+            self.assertEqual(loan.status_code, 200)
+            self.assertEqual(loan.json()["next_steps"][0]["action"], "apply_personal_loan")
+            for _ in range(2):
+                response = client.post("/chat", json={
+                    "query": "How can i get a new cheque book",
+                    "conversation_id": loan.json()["conversation_id"],
+                })
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("Service Request → Cheque Services", response.json()["response"])
+                self.assertEqual(response.json()["next_steps"][0]["action"], "view_cheque_book_steps")
 
     def test_direct_customer_journeys(self):
         from fastapi.testclient import TestClient
@@ -139,11 +162,15 @@ class LocalRegression(unittest.TestCase):
 
         with TestClient(self.app.app, client=("127.0.0.5", 50000)) as client:
             with patch.object(self.app, "load_session", side_effect=AssertionError("Unexpected session load")):
-                for question in ("Who is the PM of India?", "bsdk", "What is ONDC?", "How are you?"):
+                for question in ("Who is the PM of India?", "What is ONDC?"):
                     body = client.post("/chat", json={"query": question}).json()
                     self.assertIn("I can help with AU SFB questions", body["response"])
                     self.assertEqual(body["sources"], [])
                     self.assertEqual(body["ctas"], [])
+
+                body = client.post("/chat", json={"query": "bsdk"}).json()
+                self.assertIn("Please keep our conversation respectful", body["response"])
+                self.assertEqual(body["sources"], [])
 
             banking = "How do I open an FD account?"
             unrelated = "How many moons does Mars have?"
@@ -166,6 +193,28 @@ class LocalRegression(unittest.TestCase):
                 self.assertEqual(body["related_pages"], [])
                 retrieve.assert_called_once()
                 recover.assert_called_once()
+
+    def test_semantic_abuse_requests_respect_without_retrieval(self):
+        from fastapi.testclient import TestClient
+
+        with (
+            TestClient(self.app.app, client=("127.0.0.13", 50000)) as client,
+            patch.object(self.app.os.path, "exists", return_value=True),
+            patch.object(self.app.os.path, "isfile", return_value=False),
+            patch.object(self.app, "load_session", return_value={"selected_chat_model": "openai/chatgpt"}),
+            patch.object(self.app, "active_paths", return_value=(str(self.root), None)),
+            patch.object(self.app, "metadata_chat", side_effect=AssertionError("Unexpected retrieval")),
+            patch("inference.run_chat_model", return_value="ABUSE") as classify,
+        ):
+            for query in ("lawde", "jhatu", "behen k lawde", "teri maa ki aankh"):
+                with self.subTest(query=query):
+                    result = client.post("/chat", json={"query": query})
+                    self.assertEqual(result.status_code, 200, result.text)
+                    body = result.json()
+                    self.assertEqual(body["response"], self.app.respectful_reply(body["language"]))
+                    self.assertEqual(body["sources"], [])
+            self.assertEqual(classify.call_count, 4)
+            self.assertIn("Romanized Hindi", classify.call_args.kwargs["classification_rules"])
 
     def test_banking_abbreviations_after_scope_redirect(self):
         from fastapi.testclient import TestClient
@@ -434,6 +483,147 @@ class LocalRegression(unittest.TestCase):
                 "How can I file an LEA request and who won the IPL?"
             ))
 
+    def test_reply_to_card_recommendation_keeps_the_suggested_product(self):
+        from fastapi.testclient import TestClient
+        from metadata_router import route_question_llm
+
+        card_url = "https://www.au.bank.in/premium-banking/credit-cards/zenith-plus-credit-card"
+        blog = "https://www.au.bank.in/blogs/credit-card"
+        question = "best luxury card"
+        preference = "zero cash withdrawal"
+        records = [
+            {"url": blog, "category": "blog", "product": ["credit_card"]},
+            {"url": card_url, "category": "main", "product": ["zenith_plus_credit_card"]},
+            {"url": "https://www.au.bank.in/personal-banking/credit-cards/zenith-credit-card",
+             "category": "main", "product": ["zenith_credit_card"]},
+            {"url": "https://www.au.bank.in/faq/cash",
+             "category": "main", "product": ["cash"]},
+            {"url": "https://www.au.bank.in/fixture",
+             "category": "main", "product": [f"unrelated_fixture_{n}" for n in range(1200)]},
+        ]
+
+        def chat(*, prompt, conversation_state, **kwargs):
+            route = route_question_llm(prompt, records, conversation_state, "openai/chatgpt")
+            conversation_state.update(route["state"])
+            if prompt == question:
+                conversation_state.update(products=["zenith_credit_card"], product="zenith_credit_card")
+                return (
+                    "Zenith+ has zero cash withdrawal fees, and Zenith has curated Visa offers. "
+                    "Which matters more to you: zero cash withdrawal fees or curated Visa offers?"
+                    "\n\nRelated search results:\n" + blog
+                )
+            self.assertEqual(route["products"], ["zenith_plus_credit_card"])
+            self.assertIn(preference, route["question"])
+            self.assertIn("Zenith+ Credit Card", route["search_query"])
+            self.assertNotIn("curated Visa offers", route["search_query"])
+            return (
+                "The Zenith+ Credit Card has zero cash withdrawal fees."
+                "\n\nRelated search results:\n" + card_url
+            )
+
+        def classify(model, context, payload, history, *, classification_rules, **kwargs):
+            routing_input = json.loads(payload)
+            self.assertEqual(routing_input["current_question"], preference)
+            self.assertEqual(routing_input["recent_conversation"][0]["content"], question)
+            self.assertIn("curated Visa offers", routing_input["recent_conversation"][1]["content"])
+            self.assertIn("resolve what the current message means", classification_rules)
+            self.assertIn("zenith_plus_credit_card", routing_input["available_product_ids"])
+            self.assertLess(len(payload.encode()), 8000)
+            return json.dumps({
+                "scope": "in_scope", "intent": "single", "followup": True,
+                "products": ["zenith_plus_credit_card"],
+                "search_query": "Zenith+ Credit Card zero cash withdrawal fees",
+            })
+
+        with (
+            TestClient(self.app.app, client=("127.0.0.12", 50000)) as client,
+            patch.object(self.app, "active_paths", return_value=(str(self.root), "manifest")),
+            patch.object(self.app.os.path, "exists", return_value=True),
+            patch.object(self.app.os.path, "isfile", return_value=True),
+            patch.object(self.app, "load_session", return_value={"selected_chat_model": "openai/chatgpt"}),
+            patch.object(self.app, "au_scope_allowed", return_value=True) as scope,
+            patch.object(self.app, "_related_page_descriptions", return_value=[]),
+            patch.object(self.app, "_contextual_ctas", return_value=[]),
+            patch.object(self.app, "metadata_chat", side_effect=chat),
+            patch("inference.run_chat_model", side_effect=classify),
+        ):
+            first = client.post("/chat", json={"query": question})
+            self.assertEqual(first.status_code, 200, first.text)
+            followup = client.post("/chat", json={
+                "query": preference, "conversation_id": first.json()["conversation_id"],
+            })
+            self.assertEqual(followup.status_code, 200, followup.text)
+            self.assertIn("zero cash withdrawal fees", followup.json()["response"])
+            self.assertEqual([source["url"] for source in followup.json()["sources"]], [card_url])
+            self.assertIn("Zenith+ has zero cash withdrawal fees",
+                          scope.call_args_list[-2].args[2]["history"][-3]["content"])
+
+    def test_chat_acknowledges_context_without_answering_external_topics(self):
+        from fastapi.testclient import TestClient
+        from inference import generate_cited_answer
+
+        careers = "https://www.au.bank.in/careers"
+        loan = "https://www.au.bank.in/personal-banking/personal-loan"
+        careers_excerpt = "Explore career paths and programmes at AU SFB."
+        offers = []
+
+        def get_offer(model, question, search, embeddings, store, language_instruction, *, offer_only):
+            offers.append((question, search, offer_only))
+            return generate_cited_answer(
+                model, question, search, [(careers, careers_excerpt)], language_instruction,
+                offer_only=offer_only,
+            )
+
+        cases = (
+            (
+                "I lost my job",
+                [
+                    {"verdict": "DENY", "acknowledgment": "I’m sorry to hear you lost your job.",
+                     "offer_search": "AU SFB Careers"},
+                    {"answer": "If you’d like, you can explore our AU SFB Careers page.",
+                     "citations": [{"id": "1", "quote": careers_excerpt}]},
+                    "ALLOW",
+                ],
+                "I’m sorry to hear you lost your job.", "Careers page", [careers],
+            ),
+            (
+                "I’m happy India won the World Cup! What was the score?",
+                [{"verdict": "DENY", "acknowledgment": "I’m happy for you!", "offer_search": ""}],
+                "I’m happy for you!", "I can help with AU SFB questions", [],
+            ),
+            (
+                "It's my bday today and I need a PL to throw a party",
+                [{"verdict": "ALLOW", "acknowledgment": "Happy birthday!", "offer_search": ""}, "ALLOW"],
+                "Happy birthday!", "personal loan", [loan],
+            ),
+        )
+        with (
+            TestClient(self.app.app, client=("127.0.0.11", 50000)) as client,
+            patch.object(self.app, "active_paths", return_value=(str(self.root), "manifest")),
+            patch.object(self.app.os.path, "exists", return_value=True),
+            patch.object(self.app.os.path, "isfile", return_value=True),
+            patch.object(self.app, "load_session", return_value={"selected_chat_model": "openai/chatgpt"}),
+            patch.object(self.app, "_published_evidence_index", return_value=(None, None)),
+            patch.object(self.app, "answer_from_published_evidence", side_effect=get_offer),
+            patch.object(self.app, "_related_page_descriptions", return_value=[]),
+            patch.object(self.app, "metadata_chat", return_value=(
+                "You can explore an AU SFB personal loan.\n\nRelated search results:\n" + loan
+            )),
+            patch.object(self.app, "_contextual_ctas", return_value=[]),
+        ):
+            for question, replies, opening, expected, urls in cases:
+                with self.subTest(question=question), patch(
+                    "inference.run_chat_model",
+                    side_effect=[reply if isinstance(reply, str) else json.dumps(reply) for reply in replies],
+                ):
+                    response = client.post("/chat", json={"query": question})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    body = response.json()
+                    self.assertTrue(body["response"].startswith(opening), body)
+                    self.assertIn(expected, body["response"])
+                    self.assertEqual([source["url"] for source in body["sources"]], urls)
+        self.assertEqual(offers, [("I lost my job", "AU SFB Careers", True)])
+
     def test_unreadable_router_reply_offers_banking_topics(self):
         from metadata_router import route_question_llm
 
@@ -643,11 +833,12 @@ class LocalRegression(unittest.TestCase):
         with patch.object(self.app, "metadata_chat", return_value="NO_MATCHING_RESULTS"), patch.object(
             self.app, "get_suggestions", return_value={"suggestions": ["Low interest personal loan"]}
         ):
-            result = self.client.post("/chat", json={"query": "Cheap Loan"})
+            result = self.client.post("/chat", json={"query": "Cheap Loan. My password is fixture-secret."})
         self.assertEqual(result.status_code, 200, result.text)
         body = result.json()
         self.assertEqual(body["status"], "no_matching_results")
-        self.assertEqual(body["response"], "I Couldn’t Find An Exact Match For “Cheap Loan”. Did You Mean One Of These?")
+        self.assertEqual(body["response"], "I couldn’t find an exact match for your question. Did You Mean One Of These?")
+        self.assertNotIn("fixture-secret", body["response"])
         self.assertEqual(body["suggestions"], ["Low interest personal loan"])
         self.assertEqual(body["related_pages"], [])
 

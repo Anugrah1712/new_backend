@@ -8,6 +8,7 @@ SITE = "https://www.au.bank.in"
 CARDS_PATH = "/personal-banking/credit-cards"
 PERSONAL_LOAN_PATH = "/personal-banking/personal-loan"
 APP_FAQ = SITE + "/personal-banking/digital-banking/au-0101-mobile-banking-app/faqs"
+NETBANKING_FAQ = SITE + "/personal-banking/digital-banking/au-0101/au-0101-netbanking/faqs"
 CARD_APPLICATION_GUIDE = SITE + "/apply-now/personal/cards"
 CARD_APPLICATION = "https://cconboarding.au.bank.in/auccself/"
 CARD_APPLICATION_STATUS = "https://cconboarding.au.bank.in/application_status/"
@@ -59,6 +60,7 @@ def customer_journey(question, products):
     if re.search(r"\b(?:complaints?|complain)\b", q) and (
         re.search(r"\b(?:raise|file|lodge|submit|register|report|make|escalat\w*|track\w*|check|status)\b", q)
         or re.search(r"\b(?:i have a|customer|banking|my)\s+complaint\b|\b(?:where|how)\b.*\bcomplain\b", q)
+        or re.search(r"\b(?:want|need|would like) to complain\b", q)
         or q.rstrip(" ?.!") in {"complaint", "complaints"}
     ) and not re.search(r"\b(?:police|lea|ncrp|law enforcement)\b", q):
         url = SITE + "/support/contact-us/raise-complaint"
@@ -69,19 +71,36 @@ def customer_journey(question, products):
             answer = "To follow up on a complaint you’ve already submitted, contact our Customer Care team with your complaint reference number."
             cta = action("Call Customer Care", "call_customer_care", "tel:180012001200")
         else:
+            opening = "I’m sorry to hear something went wrong."
+            if not re.match(r"^(?:please\s+)?(?:how|where)\b", q):
+                opening += " Could you tell me what happened so I can guide you?"
             answer = (
-                "I’m sorry to hear something went wrong. To raise a complaint with us, open our "
+                opening + " To raise a complaint with us, open our "
                 "Raise a Complaint page and select the complaint or feedback form. You can also call "
                 "our Customer Care team at 1800 1200 1200 or email customercare@aubank.in."
             )
             cta = action("Raise a Complaint", "raise_complaint", url)
         return Journey(answer, (url,), (cta,))
 
+    cheque_book = bool(re.search(r"\b(?:cheque|check)[\s-]*books?\b", q))
+    if cheque_book and not re.search(
+        r"\b(?:status|track\w*|lost|stolen|stop|cancel\w*|fees?|charges?|cost|"
+        r"delay\w*|haven.t received|not received|never (?:arrived|received))\b", q
+    ) and (re.search(r"\b(?:new|request\w*|order|apply|get|need|want|reorder|issue|replace)\b", q)
+           or re.fullmatch(r"(?:cheque|check)[\s-]*books?", overview)):
+        return Journey(
+            "To request a new cheque book, sign in to AU 0101 NetBanking and open "
+            "Service Request → Cheque Services. Enter and confirm the details, then submit "
+            "your request. The bank will send the cheque book to your communication address.",
+            (NETBANKING_FAQ,), (action("View Cheque Book Steps", "view_cheque_book_steps", NETBANKING_FAQ),),
+            "cheque_book",
+        )
+
     # Use the current product first. Carry a product forward for short follow-ups.
     debit = bool(re.search(r"\bdebit\b", q))
     card = bool(_CARD.search(q) or (not debit and re.search(r"\b(?:your|our|au|best)\s+cards?\b|\bwhich cards? (?:do you offer|should i get)\b", q)))
     loan = bool(_LOAN.search(q))
-    if not (card or loan or debit) and len(q.split()) <= 12:
+    if not (card or loan or debit or cheque_book) and len(q.split()) <= 12:
         if re.search(r"\b(?:it|one|them|new\s+customer|existing\s+customer|ntb)\b", q) or re.match(
             r"^(?:and|what about|how about|how (?:can|do) i|apply|what if|emi|lounge|travel|dining|shopping|rewards?)\b", q
         ):
