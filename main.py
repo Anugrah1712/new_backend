@@ -1,15 +1,16 @@
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+import anyio
 from dataclasses import dataclass
 from pathlib import Path
-from textwrap import shorten
 from urllib.parse import unquote, urlsplit
 from dotenv import load_dotenv
 
 BASE_DIR = str(Path(__file__).resolve().parent)
 load_dotenv(Path(BASE_DIR) / ".env", override=False)
 
+from chat_privacy import sensitive_kind, log_text
 from safe_session import ChatSessions, ConversationBusy, append_chat_turn, load_session, save_session
-from related_page_metadata import fetch_application_link, fetch_page_head
+from related_page_metadata import fetch_application_link
 from customer_journeys import (
     BUSINESS_LOANS, CARDS_PATH, PERSONAL_LOAN_PATH, VISA_CREDIT_CARD, VISA_DEBIT_CARD,
     WORKING_CAPITAL_LOANS, customer_brand, customer_journey,
@@ -45,6 +46,8 @@ import uvicorn
 import os, json
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from pydantic import BaseModel, Field, StrictBool
 from wallet_guard import ChatAdmissionMiddleware, bounded_inference_settings, MAX_QUESTION_CHARS
 from model_allowlist import normalize_allowed_model, resolve_chat_model
@@ -70,13 +73,21 @@ from metadata_router import (
     card_discovery_preference,
     select_urls_with_llm,
     is_generic_savings_question,
+    is_fd_rate_discovery_request,
+    is_au_investment_option_reply,
     savings_overview_urls,
     normalize_url,
 )
 
 from inference import inference_selected_urls, indexed_source_urls
 
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+@asynccontextmanager
+async def _lifespan(app):
+    _start_catalog_warmup()
+    yield
+
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=_lifespan)
 app.add_middleware(ChatAdmissionMiddleware)
 from critical_surface_guard import CriticalSurfaceGuard
 app.add_middleware(CriticalSurfaceGuard)
@@ -94,6 +105,15 @@ def _chat_service_error(detail, status_code):
             "retry_label": "Retry",
         },
     }, status_code=status_code, headers={"Cache-Control": "no-store"})
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_payload(request, exc):
+    # Framework validation details may echo the raw text or a supplied ID.
+    if request.url.path in {"/chat", "/suggestions", "/reset"}:
+        return JSONResponse({"detail": "Invalid request data."}, status_code=422,
+                            headers={"Cache-Control": "no-store"})
+    return await request_validation_exception_handler(request, exc)
 
 
 @app.exception_handler(BudgetConfigurationError)
@@ -159,18 +179,18 @@ CREATE TABLE IF NOT EXISTS chatlog (
 conn.commit()
 
 
-def save_chat_log(question, answer, ip, project_name):
+def save_chat_log(question, answer, project_name):
     """Persist each completed chatbot turn without sharing a global cursor."""
     try:
         with sqlite3.connect(DB_PATH, timeout=15) as db:
             db.execute("""
                 INSERT INTO chatlog (question, answer, ip, project_name, timestamp)
                 VALUES (?, ?, ?, ?, ?)
-            """, (str(question), str(answer), str(ip), str(project_name),
+            """, (log_text(str(question)), log_text(str(answer)), None, str(project_name),
                   datetime.utcnow().isoformat()))
         _console.print("[SQLITE] Chat saved successfully", flush=True)
     except Exception as exc:
-        _console.print(f"[SQLITE ERROR] Failed to save chat: {exc!r}", flush=True)
+        _console.print(f"[SQLITE ERROR] Failed to save chat: {type(exc).__name__}", flush=True)
 
 
 # Keep existing deployments compatible with the previous origin settings.
@@ -488,6 +508,7 @@ def _execute_admin_rollback_locked(
         )
 
         _load_metadata_index.cache_clear()
+        _start_catalog_warmup()
 
         record_kb_audit(
             identity=admin,
@@ -632,6 +653,7 @@ async def approve_and_activate_kb(
             )
 
             _load_metadata_index.cache_clear()
+            _start_catalog_warmup()
 
             record_kb_audit(
                 identity=admin,
@@ -885,6 +907,26 @@ from datetime import datetime
 from functools import lru_cache
 
 
+def _warm_catalog():
+    from metadata_router import warm_metadata_vectors
+    try:
+        directory, manifest = active_paths(_au_bank_project_dir())
+        path = os.path.join(directory, "metadata.json")
+        info = os.stat(path)
+        records = _load_metadata_cached(path, info.st_mtime_ns, info.st_size)
+        embeddings, store = _published_evidence_index(directory, manifest, True)
+        urls = indexed_source_urls(store.docstore)
+        warm_metadata_vectors([r for r in records if r["url"] in urls], embeddings)
+        _console.print("[CACHE] Catalog ready", flush=True)
+    except Exception:
+        _logging.getLogger(__name__).exception("Catalog warmup failed, using on-demand retrieval")
+
+
+def _start_catalog_warmup():
+    if os.getenv("WARM_CHAT_CATALOG") == "1":
+        threading.Thread(target=_warm_catalog, daemon=True, name="catalog-warmup").start()
+
+
 @lru_cache(maxsize=4)
 def _load_metadata_index(
     index_dir, faiss_mtime,
@@ -948,7 +990,7 @@ def _lea_submission_contact(question):
 
 def _branch_count_limit():
     return (
-        "The published AU SFB source does not provide a verifiable branch count. "
+        "I can’t confirm our current branch count. "
         "You can check our About Us page for the latest figure."
         "\n\nRelated search results:\n" + AU_ABOUT_URL
     )
@@ -1217,9 +1259,9 @@ def answer_language_instruction(language_code, original_question):
         "For romanized Hindi/Hinglish, preserve the user's romanized style where appropriate. "
         "The original user's message is: " + repr(original_question) + ". "
         "Use the original message, NOT the rewritten English search query, to decide output language. "
-        "Give all evidence-supported details directly. When relevant information is partial and related "
-        "source links will be provided, finish with 'Please refer to the sources for more information.' "
-        "Translate that closing sentence into the required output language. "
+        "Speak directly as AU SFB using we, our and you. Never narrate retrieval, quote a "
+        "document as the speaker, or refer to provided information, sources or context. "
+        "If essential details are missing, say what you can confirm and offer a specific next step. "
         "Do not add generic statements that other information is unavailable, unless an essential "
         "specifically requested fact is truly unsupported. Never invent missing details."
     )
@@ -1747,7 +1789,7 @@ def metadata_chat(
 
     # Payout mode is determined by the current user request, not by the
     # presence of other rate tables in the retrieved article.
-    fd_rate_request = bool(re.search(
+    fd_rate_request = bool(is_fd_rate_discovery_request(prompt) or re.search(
         r"\b(fd|fds|fixed\s+deposits?|term\s+deposits?)\b", prompt, re.I
     ) and re.search(r"\b(interest|rates?|yield|returns?)\b", prompt, re.I))
     monthly_requested = bool(re.search(
@@ -1769,6 +1811,9 @@ def metadata_chat(
             "Use the standard/regular FD interest-rate table, with interest payable "
             "at maturity, as the default. For senior-citizen questions use the "
             "eligible senior-citizen column of that regular table. "
+            "If the customer states they are a senior citizen or gives an age of 60 or older, "
+            "answer with the eligible resident senior-citizen rate and tenure; do not lead with "
+            "the retail rate. Explain that eligibility terms apply. "
             "For a highest-rate question without a specified customer category, state the maximum "
             "regular retail customer rate and the maximum eligible resident senior citizen rate "
             "separately, with their respective tenures, when both are supported. "
@@ -1782,6 +1827,32 @@ def metadata_chat(
             "requested a payout frequency. Use that frequency's verified FD rate "
             "table. Do not substitute regular maturity rates for it unless the "
             "user explicitly asks for a comparison. ")
+
+    savings_interest_calculation = bool(
+        re.search(r"\bsavings?\s+accounts?\b", prompt, re.I)
+        and re.search(r"\b(interest|earn|return|calculate|calculation)\w*\b", prompt, re.I)
+        and re.search(
+            r"(?:₹|\brs\.?\s*)?\d[\d,]*(?:\.\d+)?\s*"
+            r"(?:crores?|cr|lakhs?|lacs?|lcs|l|thousand|k)\b|"
+            r"(?:₹|\brs\.?\s*)\d[\d,]*(?:\.\d+)?",
+            prompt, re.I,
+        )
+        and re.search(r"\b(?:\d+|one|a|an)\s*(?:days?|months?|years?)\b", prompt, re.I)
+    )
+    if savings_interest_calculation:
+        answer_instructions += (
+            "\nMANDATORY SAVINGS INTEREST CALCULATION POLICY: Use the official savings-rate "
+            "schedule and apply each rate only to the balance portion in its slab. Never apply "
+            "the highest advertised rate to the entire balance. For balances below ₹100 crore, "
+            "calculate interest incrementally across every applicable slab. For ₹100 crore and "
+            "above, follow the published flat-rate methodology for those balance ranges. Use "
+            "daily closing balance × applicable annual rate × days ÷ 365, summed across slabs. "
+            "When the customer says one month without dates, use 30 days and label it as an "
+            "estimate. Show the balance portion, rate, and interest calculation for each slab; "
+            "state that actual interest depends on daily closing balances and the actual number "
+            "of days. Preserve the schedule's effective date. If the rate schedule is not present, "
+            "do not estimate from a maximum advertised rate or invent slab values."
+        )
 
     answer_instructions += "\n" + (loaded_session.get("custom_prompt") or "")
 
@@ -1994,6 +2065,23 @@ def metadata_chat(
                     u, re.I
                 )]
                 print("[FD POLICY] Primary FD rate sheet not indexed; using ranked non-variant evidence")
+        if savings_interest_calculation and product == "savings_account":
+            savings_rate_path = "/interest-rates/savings-account-interest-rates"
+            savings_rate_url = next((
+                r["url"] for r in records
+                if normalize_url(r["url"]).lower().endswith(savings_rate_path)
+                and normalize_url(r["url"]) in available_urls
+            ), None)
+            if savings_rate_url:
+                urls = [savings_rate_url]
+                if response_language == "en":
+                    from inference import published_savings_interest_estimate
+                    estimate = published_savings_interest_estimate(
+                        vectorstore.docstore, savings_rate_url, search_question
+                    )
+                    if estimate:
+                        append_chat_turn(conversation_state, prompt, estimate)
+                        return RetrievedAnswer(estimate, [savings_rate_url], resolved_question)
         # Prefer the verified AU Savings Account overview for generic requests.
         # Do not allow a blog fallback to obscure an indexed official overview.
         if is_generic_savings_question(search_question) and product == "savings_account":
@@ -2100,8 +2188,19 @@ def metadata_chat(
 
 
 # Lightweight, metadata-grounded typeahead (no model call required).
+class SuggestionRequest(BaseModel):
+    q: str = Field(max_length=MAX_QUESTION_CHARS)
+
+
+@app.post("/suggestions")
+def suggest_from_body(payload: SuggestionRequest):
+    return get_suggestions(payload.q)
+
+
 @app.get("/suggestions")
 def get_suggestions(q: str):
+    if len(q) > MAX_QUESTION_CHARS or sensitive_kind(q):
+        return {"suggestions": []}
     import difflib
     q = q.strip().lower()[:160]
     if len(q) < 2:
@@ -2130,36 +2229,24 @@ def get_suggestions(q: str):
     except Exception:
         return {"suggestions": []}
 
-_related_page_workers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="related-page")
 
-
-def _related_page_descriptions(urls, metadata_path=None, *, fetch_missing=True):
+def _related_page_descriptions(urls, metadata_path=None):
     if not urls:
         return []
 
     records_by_url = {}
-    if metadata_path:
+    if metadata_path and os.path.isfile(metadata_path):
         info = os.stat(metadata_path)
         records = _load_metadata_cached(metadata_path, info.st_mtime_ns, info.st_size)
         records_by_url = {record["url"]: record for record in records}
 
-    def page_details(url):
-        record = records_by_url.get(normalize_url(url), {})
-        title = record.get("page_title", "")
-        description = record.get("page_description", "")
-        if fetch_missing and (not title or not description):
-            live_title, live_description = fetch_page_head(url)
-            title = title or live_title
-            description = description or live_description
-        return title, description or record.get("summary", "")
-
-    urls = urls[:5]
     pages = []
-    for card, (title, description) in zip(_source_cards(urls), _related_page_workers.map(page_details, urls)):
+    for url in urls[:5]:
+        record = records_by_url.get(normalize_url(url), {})
         pages.append({
-            "url": card["url"],
-            "title": title or card["title"],
-            "description": shorten(customer_brand(description), width=100, placeholder="…"),
+            "url": url,
+            "title": record.get("page_title", ""),
+            "description": record.get("page_description", ""),
         })
     return pages
 
@@ -2252,6 +2339,84 @@ def _published_support_phones(index_dir, manifest):
     return contacts
 
 
+def is_card_catalogue_request(question):
+    """Only broad English list requests, never fee, service or recommendation queries."""
+    q = " ".join(re.findall(r"\w+", question.lower()))
+    q = re.sub(r"\bau(?: small finance bank| sfb| bank)?\b", "au", q)
+    # Accept flexible word order, but leave any additional product criteria
+    # or service terms to the normal question router.
+    q = re.sub(r"\b(?:ccs?|creditcards?)\b", "credit cards", q)
+    if not re.search(r"\bcredit cards?\b", q):
+        return False
+    words = set(q.split())
+    catalogue_words = {
+        "list", "show", "tell", "give", "mention", "name", "share", "display",
+        "enumerate", "provide", "see", "know", "find", "catalogue", "catalog",
+        "range", "selection", "options", "types", "kinds", "names", "variants",
+        "all", "every", "different", "various", "complete", "full", "entire",
+    }
+    if "cards" not in words and not words.intersection(catalogue_words):
+        return False
+    if "offers" in words and not re.search(r"\bau offers\b", q):
+        return False
+    return words <= catalogue_words | {
+        "credit", "card", "cards", "au", "bank", "your", "you", "me", "i", "us",
+        "a", "the", "of", "at", "by", "from", "in", "to", "down", "out", "for",
+        "which", "what", "that", "are", "is", "do", "does", "can", "could", "would",
+        "please", "kindly", "want", "like", "currently", "available", "offered",
+        "offer", "offers", "have", "has", "provides", "provided", "there",
+    }
+
+
+def card_catalogue(records, indexed):
+    groups = {
+        CARDS_PATH: "Personal",
+        "/premium-banking/credit-cards": "Premium",
+        CARDS_PATH + "/swipeup-program": "SwipeUp",
+        "/personal-banking/commercial-credit-cards": "Commercial",
+    }
+    names = {path: set() for path in groups}
+    pages = {}
+    for row in records:
+        url = row["url"]
+        if row["category"].lower() != "main" or url not in indexed:
+            continue
+        path = urlsplit(url).path.rstrip("/")
+        pages[path] = url
+        parent, _, slug = path.rpartition("/")
+        if parent not in groups or not slug.endswith("-credit-card"):
+            continue
+        product = slug.replace("-", "_")
+        if not {product, "au_" + product}.intersection(row["product"]):
+            continue
+        title = row.get("page_title", "")
+        match = re.match(r"^(?:Apply (?:Online )?(?:for )?(?:the )?)?(.+?) Credit Cards?\b", title, re.I)
+        name = match[1] if match else slug.removesuffix("-credit-card").replace("-", " ").title()
+        names[parent].add(name)
+    sections, urls = [], []
+    for path, label in groups.items():
+        if names[path]:
+            sections.append(label + "\n" + ", ".join(sorted(names[path], key=str.casefold)))
+            if path in pages:
+                urls.append(pages[path])
+    if not sections:
+        return None
+    return ("Here are our credit cards, grouped by category.\n\n" + "\n\n".join(sections)
+            + "\n\nWould you like to compare annual fees, cashback or travel benefits?", urls)
+
+
+def representative_voice(text):
+    # Strip attribution only at sentence boundaries. Keep customer document requirements.
+    attribution = (r"(?:the )?(?:provided |available |retrieved |shared )?"
+                   r"(?:information|documents?|context|sources?|passages?|material)")
+    text = re.sub(r"(?im)(^|[.!?] +)(?:(?:according to|based on|as per|from) " + attribution
+                  + r",? +|" + attribution + r" (?:mentions?|states?|says?|shows?|indicates?) (?:that )?)"
+                  + r"([a-z])", lambda m: m[1] + m[2].upper(), text)
+    text = re.sub(r"(?i)\bAU SFB (offers|provides|charges|allows|requires)\b",
+                  lambda m: "We " + m[1].lower()[:-1], text)
+    return text.replace("Please refer to the sources for more information.", "").strip()
+
+
 @lru_cache(maxsize=2)
 def _published_travel_cards(index_dir, manifest, metadata_path):
     from faiss_manager import load_verified_docstore
@@ -2299,7 +2464,7 @@ def _budget_reference_response(question, request, conversation_id, state):
             if support:
                 urls = [support]
                 actions = [{"label": "Contact Us", "action": "contact_us", "url": support}]
-        related = _related_page_descriptions(urls, metadata_path, fetch_missing=False)
+        related = _related_page_descriptions(urls, metadata_path)
     except (OSError, RuntimeError, ValueError):
         _logging.getLogger(__name__).warning("Published references unavailable during model budget fallback")
 
@@ -2313,7 +2478,7 @@ def _budget_reference_response(question, request, conversation_id, state):
         body = "Generated answers are temporarily unavailable. For AU SFB questions, you can contact our support team or try again later."
         mode = "support_guidance"
     actions = actions or _contextual_ctas(search, urls, urls)
-    save_chat_log(question, body, request.client.host if request.client else "unknown", AU_BANK_PROJECT)
+    save_chat_log(question, body, AU_BANK_PROJECT)
     return {
         "status": "answer",
         "mode": mode,
@@ -2330,18 +2495,39 @@ def _budget_reference_response(question, request, conversation_id, state):
 
 @app.post("/chat")
 async def chat_with_bot(payload: ChatRequest, request: Request, response: Response):
+    # Screen before routing, conversation lookup, retrieval, history or provider calls.
+    kind = sensitive_kind(payload.query)
+    if kind:
+        response.headers["Cache-Control"] = "no-store"
+        message = ("For your privacy, please ask again without personal details, "
+                   "account numbers or security codes.")
+        await anyio.to_thread.run_sync(save_chat_log, f"[REDACTED:{kind}]", message, AU_BANK_PROJECT)
+        return {"status": "privacy_blocked", "response": message, "language": "en",
+                "sources": [], "related_pages": [], "ctas": [], "suggestions": []}
+
+    # Bound CPU and provider concurrency without blocking the ASGI event loop.
+    limiter = getattr(app.state, "chat_limiter", None)
+    if limiter is None:
+        limiter = app.state.chat_limiter = anyio.CapacityLimiter(4)
+    return await anyio.to_thread.run_sync(_process_chat, payload, request, response, limiter=limiter)
+
+
+def _process_chat(payload, request, response):
     response.headers["Cache-Control"] = "no-store"
     timings = {}
     stage_token = _aura_stage_timings.set(timings)
     try:
-        with chat_sessions.turn(payload.conversation_id) as (conversation_id, state):
+        with chat_sessions.turn(payload.conversation_id) as (conversation_id, state, credential):
             try:
-                return _chat_with_conversation(payload.query, request, conversation_id, state, timings)
+                result = _chat_with_conversation(payload.query, request, conversation_id, state, timings)
             except BudgetExceeded as exc:
                 if str(exc) != "Daily model token or spending budget exhausted":
                     raise
                 _logging.getLogger(__name__).info("Serving published guidance after daily model budget rejection")
-                return _budget_reference_response(payload.query, request, conversation_id, state)
+                result = _budget_reference_response(payload.query, request, conversation_id, state)
+            if credential and isinstance(result, dict) and result.get("conversation_id") == conversation_id:
+                result["reset_token"] = credential
+            return result
     except ConversationBusy as exc:
         raise HTTPException(status_code=409, detail="Another message is being processed.") from exc
     except (BudgetConfigurationError, BudgetExceeded, ProviderConfigurationError):
@@ -2353,7 +2539,7 @@ async def chat_with_bot(payload: ChatRequest, request: Request, response: Respon
             return _chat_service_error(exc.detail, exc.status_code)
         raise
     except Exception:
-        _logging.getLogger(__name__).exception("Chat processing failed")
+        _logging.getLogger(__name__).error("Chat processing failed")
         return _chat_service_error("Chat processing failed.", 500)
     finally:
         _aura_stage_timings.reset(stage_token)
@@ -2371,7 +2557,9 @@ def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data
         result["response"] = customer_brand(enforce_assistant_identity(
             strip_answer_disclaimer(answer), result.get("language", "en"),
         ))
-        for field in ("sources", "related_pages", "ctas"):
+        if result.get("language", "en") == "en":
+            result["response"] = representative_voice(result["response"])
+        for field in ("sources", "ctas"):
             for item in result.get(field, []):
                 for key in ("title", "label", "description"):
                     if item.get(key):
@@ -2392,7 +2580,6 @@ def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data
         save_chat_log(
             question=prompt,
             answer=result.get("response", ""),
-            ip=request.client.host if request.client else "unknown",
             project_name=AU_BANK_PROJECT,
         )
         result["conversation_id"] = conversation_id
@@ -2453,7 +2640,7 @@ def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data
         sources = _source_cards(urls)
         return _record_chat_response({
             "response": (
-                "I found these AU SFB pages for your question. Which option would you like more details on?"
+                "Here are some options we can explore. Which option would you like more details on?"
                 "\n\n" + "\n".join("• " + page["title"] for page in sources)
             ),
             "language": language,
@@ -2717,6 +2904,24 @@ def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data
         f"{search_prompt}\nPrevious AU SFB banking topic: {previous_topic}"
         if previous_topic else prompt
     )
+    if is_card_catalogue_request(prompt) and os.path.isfile(metadata_path):
+        info = os.stat(metadata_path)
+        records = _load_metadata_cached(metadata_path, info.st_mtime_ns, info.st_size)
+        indexed = _published_reference_index(
+            faiss_index_dir, active_manifest, os.stat(active_manifest).st_mtime_ns
+        )
+        catalogue = card_catalogue(records, indexed)
+        if catalogue:
+            body, urls = catalogue
+            state.update(products=["credit_card"], product="credit_card", pending_question=None,
+                         last_banking_question=search_prompt)
+            append_chat_turn(state, prompt, body)
+            return _record_chat_response({
+                "response": body, "language": "en", "sources": _source_cards(urls),
+                "related_pages": _related_page_descriptions(urls, metadata_path),
+                "ctas": _contextual_ctas(search_prompt, urls, urls),
+            })
+
     if (detected_lang == "en" and os.path.isfile(metadata_path)
             and card_discovery_preference(search_prompt)
             and re.search(r"\b(?:travels?|international|foreign|forex|abroad|overseas)\b", search_prompt, re.I)
@@ -2724,7 +2929,7 @@ def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data
         cards = _published_travel_cards(faiss_index_dir, active_manifest, metadata_path)
         if len(cards) >= 2:
             body = (
-                "For lower foreign-currency costs, compare these AU SFB cards with published forex "
+                "For lower foreign-currency costs, compare our cards by forex "
                 "markup and international lounge benefits. Check each card’s page for lounge eligibility "
                 "and other fees.\n\n"
                 + "\n".join(f"• {name}: {rate:g}% forex markup." for _, name, rate in cards)
@@ -2740,14 +2945,14 @@ def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data
                                 if normalize_url(record["url"]) == urls[0] and len(record["product"]) == 1), None)
                 if product:
                     focus = product
-                    body = f"{cards[0][1]} has the lowest documented forex markup of the options below.\n\n" + body
+                    body = f"{cards[0][1]} has the lowest forex markup of the options below.\n\n" + body
             state.update(products=[focus], product=focus, pending_question=None,
                          last_banking_question=search_prompt)
             append_chat_turn(state, prompt, body)
             return _record_chat_response({
                 "response": body, "language": detected_lang, "sources": _source_cards(urls),
                 "ctas": _contextual_ctas(search_prompt, urls, urls),
-                "related_pages": _related_page_descriptions(urls, metadata_path, fetch_missing=False),
+                "related_pages": _related_page_descriptions(urls, metadata_path),
             })
 
     scope_state = {} if _is_lea_query(prompt) else state
@@ -2781,7 +2986,7 @@ def _chat_with_conversation(prompt, request, conversation_id, state, _stage_data
                         "response": body,
                         "language": detected_lang,
                         "sources": _source_cards(urls),
-                        "related_pages": _related_page_descriptions(urls, fetch_missing=False),
+                        "related_pages": _related_page_descriptions(urls, metadata_path),
                     })
         return _scope_response()
 
@@ -2955,16 +3160,22 @@ async def get_config():
 
 
 class ChatReset(BaseModel):
-    conversation_id: Optional[str] = Field(default=None, max_length=128)
+    conversation_id: str = Field(min_length=1, max_length=128)
 
 
 @app.post("/reset")
-async def reset_chat(response: Response, payload: Optional[ChatReset] = None):
+async def reset_chat(request: Request, response: Response, payload: ChatReset):
+    headers = {"Cache-Control": "no-store"}
+    credential = request.scope.get("reset_credential")
+    try:
+        new_id = chat_sessions.reset(payload.conversation_id, credential) if credential else None
+    except PermissionError:
+        raise HTTPException(403, "Reset not permitted for this conversation", headers=headers) from None
+    if new_id is None:
+        raise HTTPException(401, "Invalid or expired reset token",
+                            headers={**headers, "WWW-Authenticate": "Bearer"})
     response.headers["Cache-Control"] = "no-store"
-    return {
-        "message": "Session reset successfully.",
-        "session_id": chat_sessions.reset(payload.conversation_id if payload else None),
-    }
+    return {"message": "Session reset successfully.", "session_id": new_id}
 
 
 if __name__ == "__main__":

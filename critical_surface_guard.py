@@ -1,5 +1,6 @@
 """Default-deny HTTP API access control."""
 import logging
+import re
 import os
 from ipaddress import IPv6Address, ip_address, ip_network
 
@@ -13,7 +14,11 @@ LOCAL_ADMIN_CIDRS = "127.0.0.1/32,::1/128"
 PUBLIC_ROUTES = {
     ('GET', '/get_config'),
     ('GET', '/suggestions'),
+    ('POST', '/suggestions'),
     ('POST', '/chat'),
+}
+
+SESSION_ROUTES = {
     ('POST', '/reset'),
 }
 
@@ -72,12 +77,32 @@ class CriticalSurfaceGuard:
         path = scope.get("path", "")
         route = (method, path)
 
+        # Uvicorn logs the transport scope at response start. Legacy clients
+        # send typed suggestions in the query string. Pass a private copy to
+        # routing and keep query fields out of the transport access log.
+        if path in {"/chat", "/reset", "/suggestions"} and scope.get("query_string"):
+            downstream = scope.copy()
+            scope["query_string"] = b""
+            scope = downstream
+
         if method == "OPTIONS" and path in {
-            p for _, p in PUBLIC_ROUTES | ADMIN_ROUTES
+            p for _, p in PUBLIC_ROUTES | SESSION_ROUTES | ADMIN_ROUTES
         }:
             return await self.app(scope, receive, send)
 
         if route in PUBLIC_ROUTES:
+            return await self.app(scope, receive, send)
+
+        if route in SESSION_ROUTES:
+            values = [v for k, v in scope.get("headers", []) if k.lower() == b"authorization"]
+            match = (re.fullmatch(rb"(?i:Bearer) (reset_[A-Za-z0-9_-]{43})", values[0])
+                     if len(values) == 1 else None)
+            if not match:
+                return await JSONResponse(
+                    {"detail": "Conversation authentication required"}, status_code=401,
+                    headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"},
+                )(scope, receive, send)
+            scope["reset_credential"] = match[1]
             return await self.app(scope, receive, send)
 
         if route not in ADMIN_ROUTES:

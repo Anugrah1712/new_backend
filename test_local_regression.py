@@ -36,17 +36,100 @@ class LocalRegression(unittest.TestCase):
             cls.admins[number] = {"Authorization": "Bearer " + token}
             os.environ[f"ADMIN_TOKEN_SHA256_{number}"] = hashlib.sha256(token.encode()).hexdigest()
 
+    def test_sensitive_turn_stops_before_session_or_model(self):
+        from fastapi.testclient import TestClient
+        inputs = [
+            "my customer ID is AB-23X and my name is Test Person",
+            "registered phone +91 99999 00000",
+            "My account number 1234-5678-9012",
+            "test@example.invalid", "OTP: 738 219", "CVV is 123",
+            "PAN ABCDE1234F", "my UPI id is test@bank", "my name is Test Person",
+            "१२३४ ५६७८ ९०१२", "my DOB is 2/3/91", "Cheap Loan. My password is fixture-secret.",
+        ]
+        with (
+            TestClient(self.app.app, client=("127.0.0.71", 50100)) as client,
+            patch.object(self.app.chat_sessions, "turn", side_effect=AssertionError("session touched")) as session,
+            patch("inference.run_chat_model", side_effect=AssertionError("model called")) as model,
+            patch.object(self.app, "_process_chat", side_effect=AssertionError("entered pipeline")) as pipeline,
+        ):
+            for query in inputs:
+                result = client.post("/chat", json={"query": query})
+                self.assertEqual(result.json().get("status"), "privacy_blocked", query)
+                self.assertNotIn(query, result.text)
+                row = self.app.conn.execute("SELECT question,answer,ip FROM chatlog ORDER BY id DESC LIMIT 1").fetchone()
+                self.assertRegex(row[0], r"^\[REDACTED:[A-Z_]+\]$")
+                self.assertEqual(row[1],result.json()["response"])
+                self.assertIsNone(row[2])
+            session.assert_not_called()
+            model.assert_not_called()
+            pipeline.assert_not_called()
+            self.assertEqual(client.post("/suggestions", json={"q": inputs[0]}).json(), {"suggestions": []})
+
+    def test_privacy_variants(self):
+        from chat_privacy import sensitive_kind
+        invalid = self.client.post("/suggestions", json={"q": ["private@example.invalid"]})
+        self.assertEqual(invalid.status_code, 422)
+        self.assertNotIn("private@example.invalid", invalid.text)
+        for text in ("AB123XY", "AU123XYZ", "CIF: AB-19X", "ID: XYZ123", "customer_id=ab12cd",
+                     "a/c no. 12-34-56", "99\u200b999 00000", "registered mobile ९९९९९०००००",
+                     "DOB 30 December 1991", "मेरा नाम परीक्षण है", "123 is my CVV",
+                     "card details 1111 2222 3333 4444", "email test%40example.invalid",
+                     "account holder: Example Person", "customer id is BLUE", "UPI PIN: 4321",
+                     "my customer number: QW-XY", "my phone is nine eight seven six five four"):
+            self.assertIsNotNone(sensitive_kind(text), text)
+
+
+    def test_log_defence_and_product_questions(self):
+        from chat_privacy import sensitive_kind
+        for question in ("How do I reset my password online?", "How can I reset my M-PIN?", "Where do I find my customer ID?",
+                         "How do I change my registered phone number?", "Open AU 0101",
+                         "What is the interest on ₹1,00,000 for 2 years?"):
+            self.assertIsNone(sensitive_kind(question), question)
+        self.app.save_chat_log("My phone 9999900000", "user@example.invalid", "au-bank")
+        row = self.app.conn.execute("SELECT question,answer,ip FROM chatlog ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertTrue(all(value.startswith("[REDACTED:") for value in row[:2]))
+        self.assertIsNone(row[2])
+
+    def test_empty_unauthenticated_reset_rejected_before_session_access(self):
+        with patch.object(self.app.chat_sessions, "reset") as reset:
+            response = self.client.post(
+                "/reset", content=b"",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.headers["www-authenticate"], "Bearer")
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertNotIn("session_id", response.json())
+        reset.assert_not_called()
+
+    def test_reset_expiry_and_inflight_turn(self):
+        from safe_session import ChatSessions
+        sessions = ChatSessions(ttl_seconds=30)
+        with patch("safe_session.time.monotonic", return_value=100):
+            with sessions.turn(None) as (cid, state, credential):
+                state["product"] = "test"
+        with patch("safe_session.time.monotonic", return_value=131):
+            self.assertIsNone(sessions.reset(cid, credential.encode()))
+        with sessions.turn(None) as (cid, state, credential):
+            state["product"] = "test"
+        with sessions.turn(cid) as (_, state, followup):
+            self.assertIsNone(followup)
+            self.assertTrue(sessions.reset(cid, credential.encode()))
+        with sessions.turn(cid) as (fresh, state, _):
+            self.assertNotEqual(fresh, cid)
+            self.assertEqual(state, {})
+
     def test_route_inventory_and_admin_boundary(self):
         from fastapi.routing import APIRoute
         from fastapi.testclient import TestClient
-        from critical_surface_guard import ADMIN_ROUTES, PUBLIC_ROUTES
+        from critical_surface_guard import ADMIN_ROUTES, PUBLIC_ROUTES, SESSION_ROUTES
 
         routes = {
             (method, route.path): route
             for route in self.app.app.routes if isinstance(route, APIRoute)
             for method in route.methods
         }
-        self.assertEqual(set(routes), ADMIN_ROUTES | PUBLIC_ROUTES)
+        self.assertEqual(set(routes), ADMIN_ROUTES | PUBLIC_ROUTES | SESSION_ROUTES)
         for method, path in ADMIN_ROUTES:
             with self.subTest(method=method, path=path):
                 self.assertIn(self.app.require_admin, [dep.call for dep in routes[method, path].dependant.dependencies])
@@ -245,7 +328,7 @@ class LocalRegression(unittest.TestCase):
                 ("who won IPL'26?", "I can help with AU SFB questions"),
                 ("I need a PL", "start a personal loan application"),
                 ("I need a PL", "start a personal loan application"),
-                ("let me know about cc", "AU SFB offers credit cards"),
+                ("let me know about cc", "We offer credit cards"),
                 ("what is the highest rate for a FD?", "highest rate for a regular retail fixed deposit"),
             ):
                 response = client.post("/chat", json={"query": question, "conversation_id": conversation_id})
@@ -337,7 +420,7 @@ class LocalRegression(unittest.TestCase):
                 patch.object(self.app.os.path, "exists", return_value=True),
                 patch.object(self.app, "_published_reference_index", return_value={url, card}),
                 patch.object(self.app, "_published_travel_cards", return_value=[]),
-                patch.object(self.app, "fetch_page_head", side_effect=AssertionError("Unexpected live fetch")),
+                patch("related_page_metadata.fetch_page_head", side_effect=AssertionError("Unexpected live fetch")),
                 patch("inference.run_chat_model", side_effect=exc) as model,
             ):
                 answer = client.post("/chat", json={"query": "What is the highest rate for an FD?"})
@@ -357,7 +440,41 @@ class LocalRegression(unittest.TestCase):
                     self.assertEqual(guidance.json()["mode"], "source_guidance")
                     self.assertEqual(guidance.json()["sources"][0]["url"], card)
 
-    def test_related_cards_use_page_head(self):
+    def test_catalog_vectors_reuse_shared_pages_and_refresh_changed_text(self):
+        from metadata_router import _cached_metadata_vectors
+        model = Mock()
+        model.embed_documents.side_effect = lambda texts: [[len(t)] for t in texts]
+        _cached_metadata_vectors(["a", "bb"], model)
+        rows = _cached_metadata_vectors(["bb", "ccc", "a"], model)
+        self.assertEqual(rows.tolist(), [[2], [3], [1]])
+        model.embed_documents.assert_called_with(["ccc"])
+        other = Mock()
+        other.embed_documents.return_value = [[9]]
+        self.assertEqual(_cached_metadata_vectors(["a"], other).tolist(), [[9]])
+
+    def test_card_catalogue_and_voice(self):
+        for question in [
+            "mention me all the credit cards which au sfb offers",
+            "Could you please share the full list of credit cards offered by AU Small Finance Bank?",
+            "Which credit cards does AU offer?", "List all the types of credit card",
+            "list me down all credit cards that au offers", "What credit cards do you offer?", "AU credit cards",
+        ]:
+            self.assertTrue(self.app.is_card_catalogue_request(question))
+        for question in [
+            "credit card fees", "list credit cards with lounge access", "how to apply for credit cards",
+            "which credit cards am I eligible for?", "recommend credit cards for me",
+            "what offers are available for credit cards?", "what are the annual fees for all credit cards?",
+        ]:
+            self.assertFalse(self.app.is_card_catalogue_request(question))
+        url = "https://www.au.bank.in/personal-banking/credit-cards/altura-credit-card"
+        record = dict(url=url, category="main", product=["altura_credit_card"], page_title="Altura Credit Card")
+        self.assertIsNone(self.app.card_catalogue([record], set()))
+        self.assertIn("Altura", self.app.card_catalogue([record], {url})[0])
+        for prefix in ["According to the provided information, ", "The document mentions that "]:
+            self.assertEqual(self.app.representative_voice(prefix + "AU SFB offers cards."), "We offer cards.")
+        self.assertEqual(self.app.representative_voice("Please bring your documents."), "Please bring your documents.")
+
+    def test_fetch_page_head(self):
         import httpx
         from contextlib import nullcontext
         from related_page_metadata import fetch_page_head
@@ -372,31 +489,31 @@ class LocalRegression(unittest.TestCase):
         """
         response = httpx.Response(200, text=html, headers={"Content-Type": "text/html"})
         with patch("related_page_metadata.httpx.stream", return_value=nullcontext(response)) as stream:
-            pages = self.app._related_page_descriptions([url])
             self.assertEqual(fetch_page_head(url), (
                 "Interest & Deposit Rates | AU SFB", "Compare rates for savings accounts and deposits.",
             ))
             stream.assert_called_once()
             self.assertFalse(stream.call_args.kwargs["follow_redirects"])
-        self.assertEqual(pages, [{
-            "url": url,
-            "title": "Interest & Deposit Rates | AU SFB",
-            "description": "Compare rates for savings accounts and deposits.",
-        }])
 
-    def test_related_cards_prefer_uploaded_html_metadata(self):
+    def test_related_cards_without_metadata_keep_only_link_text_blank(self):
+        url = "https://www.au.bank.in/interest-rates"
+        self.assertEqual(self.app._related_page_descriptions([url]), [
+            {"url": url, "title": "", "description": ""},
+        ])
+
+    def test_related_cards_use_exact_json_metadata(self):
         record = {
             "url": "https://www.au.bank.in/interest-rates",
             "category": "main",
             "product": ["fixed_deposit"],
             "summary": "Routing summary.",
             "page_title": "Interest Rates",
-            "page_description": "Official rates for deposits and savings accounts.",
+            "page_description": "AU SFB  deposit and savings rates. " * 5,
         }
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "metadata.json"
             path.write_text(json.dumps([record]), encoding="utf-8")
-            with patch.object(self.app, "fetch_page_head", side_effect=AssertionError("Unexpected live fetch")):
+            with patch("related_page_metadata.fetch_page_head", side_effect=AssertionError("Unexpected live fetch")):
                 pages = self.app._related_page_descriptions([record["url"]], path)
         self.assertEqual(pages, [{
             "url": record["url"],
@@ -755,6 +872,7 @@ class LocalRegression(unittest.TestCase):
         suggestions = self.client.get("/suggestions", params={"q": "savings account"})
         self.assertEqual(suggestions.status_code, 200)
         self.assertIn("Tell me about AU SFB Savings Account", suggestions.json()["suggestions"])
+        self.assertEqual(self.client.post("/suggestions", json={"q": "savings account"}).json(), suggestions.json())
         index, manifest = active_paths(self.root)
         store = load_secure_faiss(index, embeddings, manifest)
         self.assertIn("Fixture one", store.similarity_search("savings account", k=1)[0].page_content)
@@ -803,7 +921,21 @@ class LocalRegression(unittest.TestCase):
             independent = self.client.post("/chat", json={"query": question})
             self.assertEqual(independent.status_code, 200, independent.text)
             self.assertNotEqual(independent.json()["conversation_id"], cid)
-            reset = self.client.post("/reset", json={"conversation_id": cid})
+            self.assertNotIn("reset_token", follow_up.json())
+            token = first_chat.json()["reset_token"]
+            headers = {"Authorization": "Bearer " + token}
+            payload = {"conversation_id": cid}
+            for invalid in ({}, {"Authorization": "Bearer " + cid},
+                            {"Authorization": "Bearer reset_" + "x"*43},
+                            [("Authorization", "Bearer "+token)]*2):
+                self.assertEqual(self.client.post("/reset", json=payload, headers=invalid).status_code, 401)
+            other = {"conversation_id": independent.json()["conversation_id"]}
+            self.assertEqual(self.client.post("/reset", json=other, headers=headers).status_code, 403)
+            self.assertEqual(self.client.post("/reset", json={}, headers=headers).status_code, 422)
+            reset = self.client.post("/reset", json=payload, headers=headers)
+            self.assertEqual(self.client.post("/reset", json=payload, headers=headers).status_code, 401)
+            other_headers = {"Authorization": "Bearer " + independent.json()["reset_token"]}
+            self.assertEqual(self.client.post("/reset", json=other, headers=other_headers).status_code, 200)
             self.assertEqual(reset.status_code, 200, reset.text)
             self.assertNotEqual(reset.json()["session_id"], cid)
             after_reset = self.client.post("/chat", json={"query": question, "conversation_id": reset.json()["session_id"]})
@@ -817,9 +949,7 @@ class LocalRegression(unittest.TestCase):
             f"Fixture banking answer.\n\nRelated search results:\n{source}",
             [product], fd_question,
         )
-        with patch.object(self.app, "metadata_chat", return_value=answer), patch.object(
-            self.app, "fetch_page_head", return_value=("", "")
-        ):
+        with patch.object(self.app, "metadata_chat", return_value=answer):
             result = self.client.post("/chat", json={"query": fd_question})
         self.assertEqual(result.status_code, 200, result.text)
         body = result.json()
@@ -833,12 +963,11 @@ class LocalRegression(unittest.TestCase):
         with patch.object(self.app, "metadata_chat", return_value="NO_MATCHING_RESULTS"), patch.object(
             self.app, "get_suggestions", return_value={"suggestions": ["Low interest personal loan"]}
         ):
-            result = self.client.post("/chat", json={"query": "Cheap Loan. My password is fixture-secret."})
+            result = self.client.post("/chat", json={"query": "Cheap Loan."})
         self.assertEqual(result.status_code, 200, result.text)
         body = result.json()
         self.assertEqual(body["status"], "no_matching_results")
         self.assertEqual(body["response"], "I couldn’t find an exact match for your question. Did You Mean One Of These?")
-        self.assertNotIn("fixture-secret", body["response"])
         self.assertEqual(body["suggestions"], ["Low interest personal loan"])
         self.assertEqual(body["related_pages"], [])
 
@@ -959,6 +1088,65 @@ class LocalRegression(unittest.TestCase):
         self.assertIn("| 1 Year | 6.00% | 6.50% |", table)
         self.assertNotIn("6.66%", table)
         self.assertIn(url, table)
+
+    def test_fd_investment_max_rate_routes_and_shows_senior_rate_for_age(self):
+        from metadata_router import route_question_llm
+        from inference import published_rate_table
+
+        records = [{"url": "https://www.au.bank.in/fixed-deposit", "category": "main",
+                    "product": ["fixed_deposit"]}]
+        question = "need to invest 1 cr my age is 78 where can i invest to get the maximum rate of interest?"
+        routed = route_question_llm(question, records, {}, "openai/chatgpt")
+        self.assertEqual(routed["product"], "fixed_deposit")
+        followed = route_question_llm("AU SFB investment option", records,
+                                      {"pending_question": question}, "openai/chatgpt")
+        self.assertEqual(followed["product"], "fixed_deposit")
+        self.assertIn(question, followed["question"])
+
+        url = "https://www.au.bank.in/interest-rates/fixture"
+        document = SimpleNamespace(metadata={"source_url": url}, page_content=(
+            "1. Retail Interest Rates\\nTenures: 1 Year; Interest Rates (per annum): 7.00%;\\n"
+            "Tenures: 2 Years; Interest Rates (per annum): 7.50%;\\n"
+            "Tenures: 3 Years; Interest Rates (per annum): 7.25%;\\n"
+            "2. Senior Citizen Interest Rates\\nTenures: 1 Year; Interest Rates (per annum): 7.50%;\\n"
+            "Tenures: 2 Years; Interest Rates (per annum): 8.00%;\\n"
+            "Tenures: 3 Years; Interest Rates (per annum): 7.75%;\\n"
+        ))
+        table = published_rate_table(SimpleNamespace(_dict={"rates": document}), url, question)
+        self.assertIn("Eligible resident senior citizens: 8.00%", table)
+        self.assertNotIn("Retail:", table)
+
+    def test_savings_estimate_applies_incremental_balance_slabs(self):
+        from inference import published_savings_interest_estimate
+
+        url = "https://www.au.bank.in/interest-rates/savings-account-interest-rates"
+        schedule = (
+            "Applicable Interest Rates on Savings Bank Deposits w.e.f. 1 st Oct'2026\n"
+            "Balance Slab: Less than INR 1 Lakh; Rate of Interest applicable (per annum): 2.50%\n"
+            "Balance Slab: INR 1 Lakh to less than INR 3 Lakhs; Rate of Interest applicable (per annum): 2.50%\n"
+            "Balance Slab: INR 3 Lakhs to less than INR 5 Lakhs; Rate of Interest applicable (per annum): 2.75%\n"
+            "Balance Slab: INR 5 Lakhs to less than INR 10 Lakhs; Rate of Interest applicable (per annum): 3.50%\n"
+            "Balance Slab: INR 10 Lakhs to less than INR 25 Crores; Rate of Interest applicable (per annum): 6.50%\n"
+            "Balance Slab: INR 25 Crores to less than INR 100 Crores; Rate of Interest applicable (per annum): 6.75%\n"
+            "Savings Account interest will be calculated daily and paid monthly."
+        )
+        schedule_lines = schedule.splitlines()
+        store = SimpleNamespace(_dict={
+            "schedule-a": SimpleNamespace(
+                metadata={"source_url": url}, page_content="\n".join(schedule_lines[:4])
+            ),
+            "schedule-b": SimpleNamespace(
+                metadata={"source_urls": [url]}, page_content="\n".join(schedule_lines[4:])
+            ),
+        })
+        answer = published_savings_interest_estimate(
+            store, url,
+            "If I invest 11lcs in my savings account for 1 month, how much interest will I get?",
+        )
+        self.assertIn("₹3,041.10", answer)
+        self.assertIn("Next ₹1,00,000 | 6.50% | ₹534.25", answer)
+        self.assertNotIn("₹6,187.50", answer)
+        self.assertIn("1 Oct 2026", answer)
 
     def test_travel_comparison_excludes_cross_sold_account_terms(self):
         from inference import published_travel_comparison

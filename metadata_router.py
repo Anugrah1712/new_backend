@@ -1,6 +1,6 @@
 # metadata_router.py
 import json
-import hashlib
+from threading import Lock
 from collections import OrderedDict
 import re
 from functools import lru_cache
@@ -63,6 +63,7 @@ PRODUCT_CANONICAL_MAP = {
     "bulk_fd": "bulk_fixed_deposit",
     "bulk_fixed_deposits": "bulk_fixed_deposit",
 }
+@lru_cache(maxsize=4096)
 def canonical_product(product):
     key = normalize_product(product).replace(" ", "_")
     return PRODUCT_CANONICAL_MAP.get(key, key)
@@ -138,7 +139,7 @@ def validate_metadata_records(records):
             if field in item:
                 if not isinstance(item[field], str):
                     raise ValueError(f"Metadata record {i} must use text for {field}.")
-                record[field] = " ".join(item[field].split())
+                record[field] = item[field]
         result.append(record)
     return result
 def distinct_products(records):
@@ -486,25 +487,44 @@ def _evidence_relevance(question, item):
         score += 0.20
     return min(0.90, score)
 # Reuse metadata page embeddings across requests for the same product/model.
-# The cache key incorporates page text, so metadata changes invalidate entries.
+# Cache individual catalog pages so products sharing a page reuse its embedding.
 _METADATA_VECTOR_CACHE = OrderedDict()
-_METADATA_VECTOR_CACHE_LIMIT = 12
+_VECTOR_LOCK = Lock()
+_VECTOR_MODEL = None
+
+
+def _metadata_text(item):
+    return " ".join((
+        item["url"].replace("-", " ").replace("/", " "),
+        item["category"], " ".join(item["product"]).replace("_", " "),
+        item["summary"],
+    ))
 
 
 def _cached_metadata_vectors(texts, embedding_model):
-    fingerprint = hashlib.sha256(
-        json.dumps(texts, ensure_ascii=False).encode("utf-8")
-    ).hexdigest()
-    key = (id(embedding_model), fingerprint)
-    vectors = _METADATA_VECTOR_CACHE.get(key)
-    if vectors is not None:
-        _METADATA_VECTOR_CACHE.move_to_end(key)
-        return vectors
-    vectors = np.asarray(embedding_model.embed_documents(texts), dtype=np.float32)
-    _METADATA_VECTOR_CACHE[key] = vectors
-    if len(_METADATA_VECTOR_CACHE) > _METADATA_VECTOR_CACHE_LIMIT:
-        _METADATA_VECTOR_CACHE.popitem(last=False)
-    return vectors
+    global _VECTOR_MODEL
+    cache = _METADATA_VECTOR_CACHE
+    with _VECTOR_LOCK:
+        if embedding_model is not _VECTOR_MODEL:
+            cache.clear()
+            _VECTOR_MODEL = embedding_model
+        missing = list(dict.fromkeys(t for t in texts if t not in cache))
+        if missing:
+            rows = np.asarray(embedding_model.embed_documents(missing), dtype=np.float32)
+            cache.update(zip(missing, rows, strict=True))
+        result = np.stack([cache[t] for t in texts])
+        for text in texts:
+            cache.move_to_end(text)
+        while len(cache) > 8192:
+            cache.popitem(last=False)
+        return result
+
+
+def warm_metadata_vectors(records, embedding_model):
+    # Release the lock between batches for foreground requests.
+    for start in range(0, len(records), 32):
+        batch = records[start:start + 32]
+        _cached_metadata_vectors([_metadata_text(item) for item in batch], embedding_model)
 
 
 def rank_metadata_urls(question, product, records, embedding_model,
@@ -521,15 +541,7 @@ def rank_metadata_urls(question, product, records, embedding_model,
     ]
     if not candidates:
         return []
-    texts = [
-        " ".join((
-            item["url"].replace("-", " ").replace("/", " "),
-            item["category"],
-            " ".join(item["product"]).replace("_", " "),
-            item["summary"]
-        ))
-        for item in candidates
-    ]
+    texts = [_metadata_text(item) for item in candidates]
     query = question + " " + normalize_product(product)
     corpus = [query] + texts
     tfidf = TfidfVectorizer(
@@ -766,6 +778,24 @@ def bulk_fd_amount(question):
     for m in re.finditer(r"(?<![\w.])(\d{7,})(?![\w.])", q):
         amounts.append(float(m.group(1)))
     return any(amount >= 30000000 for amount in amounts)
+
+
+def is_fd_rate_discovery_request(question):
+    """Recognize lump-sum investing questions that seek the best interest rate."""
+    q = str(question or "").lower()
+    invests = re.search(r"\b(?:invest|deposit|put|place)\w*\b", q)
+    asks_rate = re.search(r"\b(?:maximum|max|highest|best|top)\b", q) and re.search(
+        r"\b(?:interest|rate|yield|return)\w*\b", q
+    )
+    asks_where = re.search(r"\bwhere\b", q) and re.search(
+        r"\b(?:invest|deposit)\w*\b", q
+    ) and re.search(r"\b(?:interest|rate|yield|return)\w*\b", q)
+    return bool((invests and asks_rate) or asks_where)
+
+
+def is_au_investment_option_reply(question):
+    q = normalize_product(question)
+    return bool(re.fullmatch(r"(?:au )?sfb investment options?", q))
 def route_question_llm(question, records, conversation_state=None, chat_model=None):
     from inference import run_chat_model
     state = dict(conversation_state or {})
@@ -818,6 +848,21 @@ def route_question_llm(question, records, conversation_state=None, chat_model=No
                          pending_question=None, last_banking_question=question)
             return {"status":"ready", "intent":"single", "products":["bulk_fixed_deposit"],
                     "product":"bulk_fixed_deposit", "question":question, "state":state}
+    pending_investment_request = state.get("pending_question")
+    continues_investment_request = bool(
+        pending_investment_request
+        and is_fd_rate_discovery_request(pending_investment_request)
+        and is_au_investment_option_reply(question)
+    )
+    if is_fd_rate_discovery_request(question) or continues_investment_request:
+        ids = {p for r in records for p in r.get("product", [])}
+        if "fixed_deposit" in ids:
+            resolved = (pending_investment_request + "\nProduct specified by user: AU SFB investment option"
+                        if continues_investment_request else question)
+            state.update(products=["fixed_deposit"], product="fixed_deposit",
+                         pending_question=None, last_banking_question=resolved)
+            return {"status": "ready", "intent": "single", "products": ["fixed_deposit"],
+                    "product": "fixed_deposit", "question": resolved, "state": state}
     # Keep classification small: product identifiers are sufficient for routing.
     # URL summaries are used later during URL ranking, not in this classifier.
     catalog = {str(product).strip(): [] for record in records

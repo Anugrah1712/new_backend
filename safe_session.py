@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import secrets
@@ -108,6 +109,7 @@ class ConversationBusy(Exception):
 class _Conversation:
     state: dict
     expires_at: float
+    reset_digest: bytes
     busy: bool = False
 
 
@@ -141,14 +143,16 @@ class ChatSessions:
 
         completed = False
         try:
-            yield token, state
+            # Never reissue the credential on a lookup by conversation ID.
+            credential = "reset_" + secrets.token_urlsafe(32) if session is None else None
+            yield token, state, credential
             completed = True
         finally:
             with self._lock:
                 if completed:
                     now = time.monotonic()
                     if session is None:
-                        self._store_new(token, state, now)
+                        self._store_new(token, state, now, hashlib.sha256(credential.encode()).digest())
                     elif self._sessions.get(token) is session:
                         session.state = state
                         session.expires_at = now + self._ttl
@@ -156,7 +160,7 @@ class ChatSessions:
                 if session is not None:
                     session.busy = False
 
-    def _store_new(self, token, state, now):
+    def _store_new(self, token, state, now, digest):
         self._prune(now)
         if len(self._sessions) >= self._capacity:
             oldest_idle = next(
@@ -165,11 +169,22 @@ class ChatSessions:
             if oldest_idle is None:
                 return
             del self._sessions[oldest_idle]
-        self._sessions[token] = _Conversation(state, now + self._ttl)
+        self._sessions[token] = _Conversation(state, now + self._ttl, digest)
 
-    def reset(self, token):
+    def reset(self, token, credential):
+        """Authenticate, check ownership and consume under the same lock."""
+        digest = hashlib.sha256(credential).digest()
         with self._lock:
-            self._sessions.pop(token, None)
+            now = time.monotonic()
+            owner = next((key for key, entry in self._sessions.items()
+                          if entry.expires_at > now and secrets.compare_digest(entry.reset_digest, digest)), None)
+            if owner is None:
+                return None
+            if owner != token:
+                raise PermissionError("Conversation mismatch")
+            # An in-flight turn checks object identity before committing, so it
+            # cannot restore a conversation deleted while it was processing.
+            del self._sessions[owner]
         # An empty reset allocates no server state until the next successful chat.
         return secrets.token_urlsafe(32)
 

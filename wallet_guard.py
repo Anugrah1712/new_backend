@@ -55,7 +55,7 @@ class ChatAdmissionMiddleware:
 
     async def __call__(self, scope, receive, send):
         path = scope.get('path')
-        if scope['type'] != 'http' or path not in {'/chat', '/reset'} or scope.get('method') != 'POST':
+        if scope['type'] != 'http' or path not in {'/chat', '/reset', '/suggestions'} or scope.get('method') != 'POST':
             return await self.app(scope, receive, send)
         headers = dict(scope.get('headers') or [])
         raw_length = headers.get(b'content-length')
@@ -89,7 +89,7 @@ class ChatAdmissionMiddleware:
                 sent = True
                 return {'type': 'http.request', 'body': body, 'more_body': False}
             return await receive()
-        if path == '/reset':
+        if path in {'/reset', '/suggestions'}:
             return await self.app(scope, replay, send)
         ip = (scope.get('client') or ('unknown', 0))[0]
         now = time.monotonic()
